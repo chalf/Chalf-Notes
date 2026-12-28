@@ -25,8 +25,12 @@ class AppStrings {
   String get emptyNotesTitle =>
       isVietnamese ? 'Chưa có ghi chú nào' : 'No notes yet';
   String get emptyNotesSubtitle => isVietnamese
-      ? 'Nhấn nút + bên dưới để tạo ghi chú đầu tiên.'
-      : 'Tap the + button below to create your first note.';
+      ? 'Nhấn nút bên dưới để bắt đầu viết ghi chú đầu tiên của bạn.'
+      : 'Tap the button below to start writing your first note.';
+  String noteCount(int count) {
+    if (isVietnamese) return '$count ghi chú';
+    return count == 1 ? '1 note' : '$count notes';
+  }
   String get newNote => isVietnamese ? 'Ghi chú mới' : 'New note';
   String get untitledNote =>
       isVietnamese ? 'Ghi chú không có tiêu đề' : 'Untitled note';

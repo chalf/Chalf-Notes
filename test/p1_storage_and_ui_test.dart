@@ -287,14 +287,14 @@ void main() {
       await tester.pumpAndSettle();
 
       // Open new note and immediately go back without typing -> must NOT save
-      await tester.tap(find.text('Ghi chú mới'));
+      await tester.tap(find.byType(FloatingActionButton));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Quay lại'));
       await tester.pumpAndSettle();
       expect(find.text('Chưa có ghi chú nào'), findsOneWidget);
 
       // Open new note, enter title, go back -> must save and show in list
-      await tester.tap(find.text('Ghi chú mới'));
+      await tester.tap(find.byType(FloatingActionButton));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField).first, 'Ghi chú P1');
       await tester.pumpAndSettle();

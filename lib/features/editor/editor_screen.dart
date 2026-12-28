@@ -280,6 +280,45 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
   }
 
+  Widget _buildStatusPill(BuildContext context, AppStrings strings) {
+    final label = _statusLabel(strings);
+    if (label.isEmpty) return const SizedBox.shrink();
+
+    final theme = Theme.of(context);
+    final isSaved = _saveStatus == SaveStatus.saved;
+    final accent = isSaved
+        ? theme.colorScheme.primary
+        : theme.colorScheme.onSurfaceVariant;
+    final icon = switch (_saveStatus) {
+      SaveStatus.saved => Icons.check_circle_outline_rounded,
+      SaveStatus.draftSaved => Icons.cloud_done_outlined,
+      SaveStatus.dirty => Icons.edit_outlined,
+      SaveStatus.idle => Icons.circle_outlined,
+    };
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 14, color: accent),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: accent,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final strings = AppStrings.of(context);
@@ -304,77 +343,137 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         appBar: AppBar(
           leading: IconButton(
             tooltip: strings.backTooltip,
-            icon: const Icon(Icons.arrow_back),
+            icon: const Icon(Icons.arrow_back_rounded),
             onPressed: _handleBackNavigation,
           ),
-          title: Text(
-            _statusLabel(strings),
-            style: theme.textTheme.labelMedium?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ),
+          title: _buildStatusPill(context, strings),
           actions: [
             if (widget.noteId != null)
               IconButton(
                 tooltip: strings.deleteNoteTooltip,
-                icon: const Icon(Icons.delete_outline),
+                icon: const Icon(Icons.delete_outline_rounded),
                 onPressed: _deleteCurrentNote,
               ),
+            const SizedBox(width: 8),
           ],
         ),
         body: _isLoading
             ? const Center(child: CircularProgressIndicator())
-            : Column(
-                children: [
-                  Expanded(
-                    key: _viewportKey,
-                    child: SingleChildScrollView(
-                      controller: _pageScrollController,
-                      padding: EdgeInsets.fromLTRB(
-                        20,
-                        8,
-                        20,
-                        keyboardInset > 0 ? 120 : 64,
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          TextField(
-                            controller: _titleController,
-                            textInputAction: TextInputAction.next,
-                            maxLines: null,
-                            style: theme.textTheme.headlineSmall?.copyWith(
-                              fontWeight: FontWeight.w700,
+            : LayoutBuilder(
+                builder: (context, constraints) {
+                  final isWide = constraints.maxWidth >= 680;
+                  final editorSheet = Container(
+                    constraints: BoxConstraints(
+                      maxWidth: isWide ? 760 : double.infinity,
+                      minHeight: constraints.maxHeight - (isWide ? 32 : 0),
+                    ),
+                    decoration: isWide
+                        ? BoxDecoration(
+                            color: theme.colorScheme.surface,
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: theme.colorScheme.outlineVariant,
                             ),
-                            decoration: InputDecoration(
-                              hintText: strings.titleHint,
-                              border: InputBorder.none,
-                              isCollapsed: true,
-                              contentPadding: const EdgeInsets.symmetric(
-                                vertical: 8,
+                          )
+                        : BoxDecoration(color: theme.colorScheme.surface),
+                    padding: EdgeInsets.fromLTRB(
+                      isWide ? 36 : 20,
+                      isWide ? 28 : 16,
+                      isWide ? 36 : 20,
+                      keyboardInset > 0 ? 120 : 64,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        TextField(
+                          controller: _titleController,
+                          textInputAction: TextInputAction.next,
+                          maxLines: null,
+                          style: theme.textTheme.headlineSmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.4,
+                            color: theme.colorScheme.onSurface,
+                          ),
+                          decoration: InputDecoration(
+                            hintText: strings.titleHint,
+                            hintStyle: TextStyle(
+                              color: theme.colorScheme.outline,
+                              fontWeight: FontWeight.w600,
+                            ),
+                            border: InputBorder.none,
+                            isCollapsed: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: 8,
+                            ),
+                          ),
+                          onSubmitted: (_) {
+                            _bodyFocusNode.requestFocus();
+                          },
+                        ),
+                        Divider(
+                          height: 28,
+                          color: theme.colorScheme.outlineVariant,
+                        ),
+                        QuillEditor(
+                          controller: _quillController,
+                          focusNode: _bodyFocusNode,
+                          scrollController: _editorInternalScrollController,
+                          config: QuillEditorConfig(
+                            editorKey: _editorKey,
+                            scrollable: false,
+                            placeholder: strings.bodyHint,
+                            padding: const EdgeInsets.only(bottom: 160),
+                            customStyles: DefaultStyles(
+                              paragraph: DefaultTextBlockStyle(
+                                TextStyle(
+                                  fontSize: 16,
+                                  height: 1.6,
+                                  color: theme.colorScheme.onSurface,
+                                ),
+                                HorizontalSpacing.zero,
+                                const VerticalSpacing(4, 4),
+                                VerticalSpacing.zero,
+                                null,
+                              ),
+                              placeHolder: DefaultTextBlockStyle(
+                                TextStyle(
+                                  fontSize: 16,
+                                  height: 1.6,
+                                  color: theme.colorScheme.outline,
+                                ),
+                                HorizontalSpacing.zero,
+                                const VerticalSpacing(4, 4),
+                                VerticalSpacing.zero,
+                                null,
                               ),
                             ),
-                            onSubmitted: (_) {
-                              _bodyFocusNode.requestFocus();
-                            },
                           ),
-                          const Divider(height: 20),
-                          QuillEditor(
-                            controller: _quillController,
-                            focusNode: _bodyFocusNode,
-                            scrollController: _editorInternalScrollController,
-                            config: QuillEditorConfig(
-                              editorKey: _editorKey,
-                              scrollable: false,
-                              placeholder: strings.bodyHint,
-                              padding: const EdgeInsets.only(bottom: 160),
-                            ),
-                          ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
+                  );
+
+                  return Column(
+                    children: [
+                      Expanded(
+                        key: _viewportKey,
+                        child: SingleChildScrollView(
+                          controller: _pageScrollController,
+                          padding: isWide
+                              ? const EdgeInsets.symmetric(
+                                  horizontal: 24,
+                                  vertical: 16,
+                                )
+                              : EdgeInsets.zero,
+                          child: Align(
+                            alignment: Alignment.topCenter,
+                            child: editorSheet,
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
       ),
     );
