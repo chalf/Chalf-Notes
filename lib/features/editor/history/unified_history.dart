@@ -143,14 +143,18 @@ class UnifiedHistory extends ChangeNotifier {
     if (_groupDepth > 0) {
       _groupDepth--;
       if (_groupDepth == 0) {
-        // Capture any toggledStyle update applied at the end of the group
-        // (e.g., applying a heading preset to an empty paragraph).
+        // Capture the final selection and toggledStyle at the end of the group
+        // (e.g. TapToType updating selection after compose, BUG-20; or empty
+        // heading preset setting pending bold, BUG-12).
         if (_groupHasEntry &&
             _undoStack.isNotEmpty &&
             _undoStack.last is TextHistoryEntry) {
-          (_undoStack.last as TextHistoryEntry).afterToggledStyle =
-              quillController.toggledStyle;
+          final entry = _undoStack.last as TextHistoryEntry;
+          entry.afterSelection = quillController.selection;
+          entry.afterToggledStyle = quillController.toggledStyle;
         }
+        _lastSelection = quillController.selection;
+        _lastEditOffset = _lastSelection.extentOffset;
         _lastToggledStyle = quillController.toggledStyle;
         _forceNewGroup = true;
         _groupHasEntry = false;

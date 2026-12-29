@@ -16,6 +16,7 @@ import 'editor_auto_saver.dart';
 import 'history/unified_history.dart';
 import 'text/presets.dart';
 import 'text/rich_text_controller.dart';
+import 'text/tap_to_type.dart';
 import 'toolbar_bottom/bottom_format_bar.dart';
 
 class _ToggleFormatIntent extends Intent {
@@ -197,6 +198,22 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
   }
 
+  bool _handleTapToType(Offset globalPosition) {
+    if (_isDeleting || _deletedSuccessfully || _history == null) return false;
+    final result = TapToTypeHelper.handleTap(
+      globalTapPosition: globalPosition,
+      editorKey: _editorKey,
+      controller: _quillController,
+      history: _history!,
+      focusNode: _bodyFocusNode,
+    );
+    if (result.insertedLines > 0) {
+      _scheduleEnsureCaretVisible();
+      return true;
+    }
+    return false;
+  }
+
   void _scheduleEnsureCaretVisible() {
     if (_pendingScrollToCaret) return;
     _pendingScrollToCaret = true;
@@ -366,11 +383,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         children: [
           Icon(icon, size: 14, color: accent),
           const SizedBox(width: 6),
-          Text(
-            label,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: accent,
-              fontWeight: FontWeight.w600,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: accent,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],
@@ -456,11 +477,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             : LayoutBuilder(
                 builder: (context, constraints) {
                   final isWide = constraints.maxWidth >= 680;
-                  final editorSheet = Container(
-                    constraints: BoxConstraints(
-                      maxWidth: isWide ? 760 : double.infinity,
-                      minHeight: constraints.maxHeight - (isWide ? 32 : 0),
-                    ),
+                  final editorSheet = GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onTapUp: (details) =>
+                        _handleTapToType(details.globalPosition),
+                    child: Container(
+                      constraints: BoxConstraints(
+                        maxWidth: isWide ? 760 : double.infinity,
+                        minHeight: constraints.maxHeight - (isWide ? 32 : 0),
+                      ),
                     decoration: isWide
                         ? BoxDecoration(
                             color: theme.colorScheme.surface,
@@ -519,6 +544,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                             placeholder: strings.bodyHint,
                             padding: const EdgeInsets.only(bottom: 160),
                             customStyles: buildChalfEditorStyles(theme),
+                            onTapUp: (details, _) =>
+                                _handleTapToType(details.globalPosition),
                             customShortcuts: const <ShortcutActivator, Intent>{
                               SingleActivator(
                                 LogicalKeyboardKey.keyZ,
@@ -593,7 +620,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                         ),
                       ],
                     ),
-                  );
+                  ),
+                );
 
                   return AbsorbPointer(
                     absorbing: _isDeleting,

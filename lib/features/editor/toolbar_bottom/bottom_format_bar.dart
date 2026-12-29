@@ -112,9 +112,12 @@ class BottomFormatBarState extends State<BottomFormatBar> {
                       shadowColor: Colors.black38,
                       borderRadius: BorderRadius.circular(20),
                       clipBehavior: Clip.antiAlias,
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(maxHeight: height),
-                        child: content(context),
+                      child: MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: 1.35,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(maxHeight: height),
+                          child: content(context),
+                        ),
                       ),
                     ),
                   ),
@@ -135,8 +138,10 @@ class BottomFormatBarState extends State<BottomFormatBar> {
     final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
     final isTablet = MediaQuery.sizeOf(context).shortestSide >= 600;
 
-    return TextFieldTapRegion(
-      child: Material(
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.35,
+      child: TextFieldTapRegion(
+        child: Material(
         color: theme.colorScheme.surface,
         child: Container(
           decoration: BoxDecoration(
@@ -312,6 +317,7 @@ class BottomFormatBarState extends State<BottomFormatBar> {
             ),
           ),
         ),
+      ),
       ),
     );
   }

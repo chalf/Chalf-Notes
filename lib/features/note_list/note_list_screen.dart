@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -25,24 +27,37 @@ class NoteListScreen extends ConsumerWidget {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final width = constraints.maxWidth;
+            final textScale = MediaQuery.textScalerOf(context).scale(1.0);
             final isTablet = width >= 640;
             final crossAxisCount = width >= 1024 ? 3 : (isTablet ? 2 : 1);
             final horizontalPad = isTablet ? 24.0 : 16.0;
+            final appBarHeight = math.max(
+              68.0,
+              MediaQuery.textScalerOf(context).scale(40) + 28,
+            );
+            final gridCardExtent =
+                168.0 + (textScale - 1.0).clamp(0.0, 2.0) * 116.0;
 
             return CustomScrollView(
               slivers: [
                 SliverAppBar(
                   pinned: true,
-                  toolbarHeight: 68,
+                  toolbarHeight: appBarHeight,
                   titleSpacing: horizontalPad,
                   title: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(strings.appTitle),
+                      Text(
+                        strings.appTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                       if (count != null && count > 0)
                         Text(
                           strings.noteCount(count),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.labelMedium?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                             fontWeight: FontWeight.w500,
@@ -179,7 +194,7 @@ class NoteListScreen extends ConsumerWidget {
                                 crossAxisCount: crossAxisCount,
                                 mainAxisSpacing: 16,
                                 crossAxisSpacing: 16,
-                                mainAxisExtent: 168,
+                                mainAxisExtent: gridCardExtent,
                               ),
                           delegate: SliverChildBuilderDelegate(
                             (context, index) {
@@ -262,6 +277,7 @@ class NoteListScreen extends ConsumerWidget {
   Future<void> _showSettingsSheet(BuildContext context) async {
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
       builder: (_) => const _SettingsSheet(),
     );
@@ -419,9 +435,12 @@ class _SettingsSheet extends ConsumerWidget {
     final notifier = ref.read(appSettingsProvider.notifier);
     final theme = Theme.of(context);
     final localeCode = settings.locale?.languageCode ?? 'system';
+    final width = MediaQuery.sizeOf(context).width;
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final useWrapChips = width < 400 || textScale >= 1.3;
 
     return SafeArea(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(24, 4, 24, 28),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -443,30 +462,68 @@ class _SettingsSheet extends ConsumerWidget {
               ),
             ),
             const SizedBox(height: 10),
-            SegmentedButton<ThemeMode>(
-              style: SegmentedButton.styleFrom(
-                minimumSize: const Size(0, 48),
+            if (useWrapChips)
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    avatar: const Icon(Icons.brightness_auto_outlined, size: 18),
+                    label: Text(strings.themeSystem),
+                    selected: settings.themeMode == ThemeMode.system,
+                    onSelected: (_) => notifier.setThemeMode(ThemeMode.system),
+                  ),
+                  ChoiceChip(
+                    avatar: const Icon(Icons.light_mode_outlined, size: 18),
+                    label: Text(strings.themeLight),
+                    selected: settings.themeMode == ThemeMode.light,
+                    onSelected: (_) => notifier.setThemeMode(ThemeMode.light),
+                  ),
+                  ChoiceChip(
+                    avatar: const Icon(Icons.dark_mode_outlined, size: 18),
+                    label: Text(strings.themeDark),
+                    selected: settings.themeMode == ThemeMode.dark,
+                    onSelected: (_) => notifier.setThemeMode(ThemeMode.dark),
+                  ),
+                ],
+              )
+            else
+              SegmentedButton<ThemeMode>(
+                style: SegmentedButton.styleFrom(
+                  minimumSize: const Size(0, 48),
+                ),
+                segments: [
+                  ButtonSegment(
+                    value: ThemeMode.system,
+                    icon: const Icon(Icons.brightness_auto_outlined, size: 18),
+                    label: Text(
+                      strings.themeSystem,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  ButtonSegment(
+                    value: ThemeMode.light,
+                    icon: const Icon(Icons.light_mode_outlined, size: 18),
+                    label: Text(
+                      strings.themeLight,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  ButtonSegment(
+                    value: ThemeMode.dark,
+                    icon: const Icon(Icons.dark_mode_outlined, size: 18),
+                    label: Text(
+                      strings.themeDark,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+                selected: {settings.themeMode},
+                onSelectionChanged: (s) => notifier.setThemeMode(s.first),
               ),
-              segments: [
-                ButtonSegment(
-                  value: ThemeMode.system,
-                  icon: const Icon(Icons.brightness_auto_outlined, size: 18),
-                  label: Text(strings.themeSystem),
-                ),
-                ButtonSegment(
-                  value: ThemeMode.light,
-                  icon: const Icon(Icons.light_mode_outlined, size: 18),
-                  label: Text(strings.themeLight),
-                ),
-                ButtonSegment(
-                  value: ThemeMode.dark,
-                  icon: const Icon(Icons.dark_mode_outlined, size: 18),
-                  label: Text(strings.themeDark),
-                ),
-              ],
-              selected: {settings.themeMode},
-              onSelectionChanged: (s) => notifier.setThemeMode(s.first),
-            ),
             const SizedBox(height: 24),
             Text(
               strings.languageSection,
@@ -476,30 +533,65 @@ class _SettingsSheet extends ConsumerWidget {
               ),
             ),
             const SizedBox(height: 10),
-            SegmentedButton<String>(
-              style: SegmentedButton.styleFrom(
-                minimumSize: const Size(0, 48),
+            if (useWrapChips)
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: Text(strings.languageSystem),
+                    selected: localeCode == 'system',
+                    onSelected: (_) => notifier.setLocale(null),
+                  ),
+                  ChoiceChip(
+                    label: Text(strings.languageVietnamese),
+                    selected: localeCode == 'vi',
+                    onSelected: (_) => notifier.setLocale(const Locale('vi')),
+                  ),
+                  ChoiceChip(
+                    label: Text(strings.languageEnglish),
+                    selected: localeCode == 'en',
+                    onSelected: (_) => notifier.setLocale(const Locale('en')),
+                  ),
+                ],
+              )
+            else
+              SegmentedButton<String>(
+                style: SegmentedButton.styleFrom(
+                  minimumSize: const Size(0, 48),
+                ),
+                segments: [
+                  ButtonSegment(
+                    value: 'system',
+                    label: Text(
+                      strings.languageSystem,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  ButtonSegment(
+                    value: 'vi',
+                    label: Text(
+                      strings.languageVietnamese,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  ButtonSegment(
+                    value: 'en',
+                    label: Text(
+                      strings.languageEnglish,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+                selected: {localeCode},
+                onSelectionChanged: (s) {
+                  final code = s.first;
+                  notifier.setLocale(code == 'system' ? null : Locale(code));
+                },
               ),
-              segments: [
-                ButtonSegment(
-                  value: 'system',
-                  label: Text(strings.languageSystem),
-                ),
-                ButtonSegment(
-                  value: 'vi',
-                  label: Text(strings.languageVietnamese),
-                ),
-                ButtonSegment(
-                  value: 'en',
-                  label: Text(strings.languageEnglish),
-                ),
-              ],
-              selected: {localeCode},
-              onSelectionChanged: (s) {
-                final code = s.first;
-                notifier.setLocale(code == 'system' ? null : Locale(code));
-              },
-            ),
           ],
         ),
       ),
@@ -582,7 +674,11 @@ class _NoteListCard extends StatelessWidget {
                 const SizedBox(height: 8),
                 Text(
                   preview,
-                  maxLines: isGrid ? 3 : 2,
+                  maxLines:
+                      isGrid &&
+                          MediaQuery.textScalerOf(context).scale(1.0) > 1.3
+                      ? 2
+                      : (isGrid ? 3 : 2),
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodyMedium?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
