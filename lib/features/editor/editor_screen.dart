@@ -63,6 +63,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     Note? existing;
     if (widget.noteId != null) {
       existing = await repo.getNoteById(widget.noteId!);
+      if (!mounted) return;
     }
 
     _isHydrating = true;
@@ -92,6 +93,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         _strokes = const <Stroke>[];
         _quillController = QuillController.basic();
       }
+      _lastTitle = _titleController.text;
       _lastBodyDeltaJson = jsonEncode(
         _quillController.document.toDelta().toJson(),
       );
@@ -102,6 +104,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
     _autoSaver = EditorAutoSaver(
       repository: repo,
+      isNewNote: existing == null,
       buildSnapshot: _buildNoteSnapshot,
       onStatusChanged: (status) {
         if (mounted) {
@@ -153,8 +156,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     );
   }
 
+  String _lastTitle = '';
   void _onTitleChanged() {
-    if (_isHydrating) return;
+    if (_isHydrating || _lastTitle == _titleController.text) return;
+    _lastTitle = _titleController.text;
     _autoSaver?.markDirty();
   }
 
@@ -234,7 +239,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     if (_isPopping) return;
     _isPopping = true;
     if (!_deletedExplicitly) {
-      await _autoSaver?.saveOfficial();
+      final saver = _autoSaver;
+      if (saver != null) {
+        do {
+          if (!await saver.saveOfficial()) break;
+        } while (mounted && saver.isDirty);
+      }
     }
     if (mounted) {
       Navigator.of(context).pop();
@@ -348,7 +358,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           ),
           title: _buildStatusPill(context, strings),
           actions: [
-            if (widget.noteId != null)
+            if (!_isLoading && widget.noteId != null)
               IconButton(
                 tooltip: strings.deleteNoteTooltip,
                 icon: const Icon(Icons.delete_outline_rounded),

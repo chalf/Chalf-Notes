@@ -285,7 +285,7 @@ class NoteListScreen extends ConsumerWidget {
           action: SnackBarAction(
             label: strings.undo,
             onPressed: () {
-              repo.saveNote(note);
+              repo.restoreNote(note);
             },
           ),
         ),

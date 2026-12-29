@@ -3,12 +3,7 @@ import 'dart:async';
 import '../../data/note_repository.dart';
 import '../../domain/note.dart';
 
-enum SaveStatus {
-  idle,
-  dirty,
-  draftSaved,
-  saved,
-}
+enum SaveStatus { idle, dirty, draftSaved, saved }
 
 typedef NoteSnapshotBuilder = Note Function(DateTime now);
 
@@ -20,6 +15,7 @@ typedef NoteSnapshotBuilder = Note Function(DateTime now);
 class EditorAutoSaver {
   EditorAutoSaver({
     required this.repository,
+    required this._isNewNote,
     required this.buildSnapshot,
     this.draftDelay = const Duration(seconds: 10),
     this.onStatusChanged,
@@ -33,6 +29,8 @@ class EditorAutoSaver {
   final DateTime Function() _clock;
 
   Timer? _draftTimer;
+  bool _isNewNote;
+  int _revision = 0;
   bool _isDirty = false;
   bool _hasPendingDraft = false;
   bool _isDisposed = false;
@@ -51,6 +49,7 @@ class EditorAutoSaver {
   /// Marks the note as modified and resets the 10-second draft auto-save timer.
   void markDirty() {
     if (_isDisposed) return;
+    _revision++;
     _isDirty = true;
     _setStatus(SaveStatus.dirty);
     _draftTimer?.cancel();
@@ -67,14 +66,14 @@ class EditorAutoSaver {
   }
 
   Future<bool> saveDraft() async {
-    if (_isDisposed || !_isDirty) return false;
-    final previous = _inFlight;
-    if (previous != null) {
-      await previous;
+    while (_inFlight != null) {
+      await _inFlight;
     }
+    if (_isDisposed || !_isDirty) return false;
     final completer = Completer<void>();
     _inFlight = completer.future;
     try {
+      final revision = _revision;
       final now = _clock();
       final snapshot = buildSnapshot(now);
       final draft = NoteDraft(
@@ -90,7 +89,7 @@ class EditorAutoSaver {
       );
       if (saved) {
         _hasPendingDraft = true;
-        if (!_isDisposed) {
+        if (!_isDisposed && revision == _revision) {
           _setStatus(SaveStatus.draftSaved);
         }
       }
@@ -106,24 +105,34 @@ class EditorAutoSaver {
   Future<bool> saveOfficial() async {
     _draftTimer?.cancel();
     _draftTimer = null;
-    if (!_isDirty && !_hasPendingDraft) return false;
 
-    final previous = _inFlight;
-    if (previous != null) {
-      await previous;
+    while (_inFlight != null) {
+      await _inFlight;
     }
+    if (_isDisposed || (!_isDirty && !_hasPendingDraft)) return false;
     final completer = Completer<void>();
     _inFlight = completer.future;
     try {
+      final revision = _revision;
       final now = _clock();
       final snapshot = buildSnapshot(now);
-      final saved = await repository.saveNote(snapshot);
-      _isDirty = false;
-      _hasPendingDraft = false;
-      if (saved && !_isDisposed) {
-        _setStatus(SaveStatus.saved);
+      // The first draft may already have created a row for this session.
+      final discard = _isNewNote && snapshot.isContentEmpty;
+      if (discard) {
+        if (_hasPendingDraft) await repository.deleteNote(snapshot.id);
+      } else {
+        if (!await repository.saveNote(snapshot)) return false;
+        _isNewNote = false;
       }
-      return saved;
+      _hasPendingDraft = false;
+      // A later edit already scheduled its own draft via markDirty().
+      if (revision == _revision) {
+        _isDirty = false;
+        if (!_isDisposed) {
+          _setStatus(discard ? SaveStatus.idle : SaveStatus.saved);
+        }
+      }
+      return !discard;
     } finally {
       completer.complete();
       if (_inFlight == completer.future) {

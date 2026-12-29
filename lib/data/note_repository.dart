@@ -48,20 +48,28 @@ class NoteRepository {
 
     final plain = note.bodyPlainText;
     final folded = NoteJsonCodec.foldPlainText(note.title, plain);
-    final companion = NotesCompanion(
+    final official = note.copyWith(plainFolded: folded, clearDraft: true);
+    await _db.into(_db.notes).insertOnConflictUpdate(_toRow(official));
+    return true;
+  }
+
+  /// Undo deletion without promoting a draft or changing the sort order.
+  Future<void> restoreNote(Note note) async {
+    await _db.into(_db.notes).insert(_toRow(note));
+  }
+
+  NotesCompanion _toRow(Note note) {
+    return NotesCompanion(
       id: Value(note.id),
       title: Value(note.title),
       bodyDeltaJson: Value(note.bodyDeltaJson),
       strokesJson: Value(NoteJsonCodec.encodeStrokes(note.strokes)),
       pageWidth: Value(note.pageWidth),
-      plainFolded: Value(folded),
+      plainFolded: Value(note.plainFolded),
       createdAt: Value(note.createdAt),
       updatedAt: Value(note.updatedAt),
-      draftJson: const Value(null),
+      draftJson: Value(note.draftJson),
     );
-
-    await _db.into(_db.notes).insertOnConflictUpdate(companion);
-    return true;
   }
 
   /// 10-second auto-save draft: stores versioned draft JSON without creating a

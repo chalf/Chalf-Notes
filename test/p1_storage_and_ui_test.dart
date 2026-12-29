@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:chalf_notes/app/app.dart';
@@ -38,7 +39,200 @@ Note _makeNote({
   );
 }
 
+class _DelayedRepository extends NoteRepository {
+  _DelayedRepository(super.db);
+  final readGate = Completer<void>();
+  final writeGate = Completer<void>();
+  final writing = Completer<void>();
+
+  @override
+  Future<Note?> getNoteById(String id) async {
+    await readGate.future;
+    return _makeNote(id: id, title: 'Loaded');
+  }
+
+  @override
+  Future<bool> saveNote(Note note) async {
+    writing.complete();
+    await writeGate.future;
+    return super.saveNote(note);
+  }
+}
+
 void main() {
+  group('P1 regression', () {
+    late AppDatabase db;
+    late NoteRepository repo;
+    late Note note;
+    setUp(() {
+      db = AppDatabase(NativeDatabase.memory());
+      repo = NoteRepository(db);
+      note = _makeNote(id: 'p1', title: 'Original');
+    });
+    tearDown(() => db.close());
+
+    for (final origin in ['draft', 'existing', 'paused']) {
+      test('empty $origin note survives only after official save', () async {
+        final saver = EditorAutoSaver(
+          repository: repo,
+          isNewNote: origin != 'existing',
+          buildSnapshot: (_) => note,
+        );
+        addTearDown(saver.dispose);
+        if (origin == 'existing') {
+          await repo.saveNote(note);
+        } else {
+          saver.markDirty();
+          if (origin == 'paused') {
+            expect(await saver.saveOfficial(), isTrue);
+          } else {
+            expect(await saver.saveDraft(), isTrue);
+            expect((await repo.getNoteById(note.id))?.draftJson, isNotNull);
+          }
+        }
+        note = _makeNote(id: note.id);
+        saver.markDirty();
+        final saved = await saver.saveOfficial();
+        final stored = await repo.getNoteById(note.id);
+        if (origin == 'draft') {
+          expect(stored, isNull);
+          expect(saved, isFalse);
+        } else {
+          expect(stored!.isContentEmpty, isTrue);
+          expect(saved, isTrue);
+        }
+      });
+    }
+
+    test(
+      'edits during official save stay dirty and reach the next draft',
+      () async {
+        final delayed = _DelayedRepository(db);
+        final saver = EditorAutoSaver(
+          repository: delayed,
+          isNewNote: true,
+          buildSnapshot: (_) => note,
+        );
+        addTearDown(saver.dispose);
+        saver.markDirty();
+        final pending = saver.saveOfficial();
+        await delayed.writing.future;
+        note = _makeNote(id: note.id, title: 'Next');
+        saver.markDirty();
+        delayed.writeGate.complete();
+        await pending;
+        expect(saver.isDirty, isTrue);
+        expect(saver.status, SaveStatus.dirty);
+        await saver.saveDraft();
+        final stored = await repo.getNoteById(note.id);
+        expect(NoteJsonCodec.tryDecodeDraft(stored!.draftJson!)!.title, 'Next');
+      },
+    );
+
+    Future<void> openList(WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({'app_locale_code': 'vi'});
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [noteRepositoryProvider.overrideWithValue(repo)],
+          child: const ChalfNotesApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> closeList(WidgetTester tester) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(Duration.zero);
+    }
+
+    testWidgets('back during loading disposes the editor safely', (
+      tester,
+    ) async {
+      await repo.saveNote(note);
+      final delayed = _DelayedRepository(db);
+      repo = delayed;
+      await openList(tester);
+      await tester.tap(find.text(note.title));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      await tester.tap(find.byTooltip('Quay lại'));
+      await tester.pumpAndSettle();
+      expect(find.text(note.title), findsOneWidget);
+      delayed.readGate.complete();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      await closeList(tester);
+    });
+
+    testWidgets('title selection leaves updatedAt unchanged, typing saves', (
+      tester,
+    ) async {
+      await repo.saveNote(note);
+      await openList(tester);
+      for (final edit in [false, true]) {
+        await tester.tap(find.text(note.title));
+        await tester.pumpAndSettle();
+        final title = find.byType(TextField).first;
+        await tester.tap(title);
+        await tester.pump();
+        if (edit) await tester.enterText(title, 'Original!');
+        await tester.tap(find.byTooltip('Quay lại'));
+        await tester.pumpAndSettle();
+        final stored = await repo.getNoteById(note.id);
+        if (edit) {
+          expect(stored!.title, 'Original!');
+        } else {
+          expect(stored!.updatedAt, note.updatedAt);
+        }
+      }
+      await closeList(tester);
+    });
+
+    Future<Note> seedDraft() async {
+      await repo.saveNote(note);
+      await repo.saveDraft(
+        baseNote: note,
+        draft: NoteDraft(
+          title: 'Draft',
+          bodyDeltaJson: kEmptyDeltaJson,
+          strokes: const [],
+          pageWidth: note.pageWidth,
+          savedAt: DateTime(2026, 12, 29),
+        ),
+      );
+      return (await repo.getNoteById(note.id))!;
+    }
+
+    test(
+      'repository restores deleted row including its pending draft',
+      () async {
+        final before = await seedDraft();
+        await repo.deleteNote(before.id);
+        await repo.restoreNote(before);
+        final after = await repo.getNoteById(before.id);
+        expect(after!.draftJson, before.draftJson);
+        expect(after.updatedAt, before.updatedAt);
+        expect(after.plainFolded, before.plainFolded);
+        expect(after.title, before.title);
+      },
+    );
+
+    testWidgets('undo restores the draft and timestamp', (tester) async {
+      final before = await seedDraft();
+      await openList(tester);
+      await tester.tap(find.byTooltip('Xóa ghi chú'));
+      await tester.pumpAndSettle();
+      expect(await repo.getNoteById(note.id), isNull);
+      await tester.tap(find.text('Hoàn tác'));
+      await tester.pumpAndSettle();
+      final after = await repo.getNoteById(note.id);
+      expect(after!.draftJson, before.draftJson);
+      expect(after.updatedAt, before.updatedAt);
+      await closeList(tester);
+    });
+  });
+
   group('NoteJsonCodec (versioned JSON)', () {
     test('round-trips Note with version=1, delta, and raw strokes', () {
       final stroke = const Stroke(
@@ -73,10 +267,7 @@ void main() {
 
     test('rejects unsupported future schema version', () {
       final futureJson = jsonEncode({'version': 99, 'id': 'x'});
-      expect(
-        () => NoteJsonCodec.decodeNote(futureJson),
-        throwsFormatException,
-      );
+      expect(() => NoteJsonCodec.decodeNote(futureJson), throwsFormatException);
     });
 
     test('round-trips NoteDraft with version=1', () {
@@ -127,10 +318,7 @@ void main() {
         pageWidth: 1000,
         savedAt: DateTime(2026, 12, 28),
       );
-      expect(
-        await repo.saveDraft(baseNote: empty, draft: emptyDraft),
-        isFalse,
-      );
+      expect(await repo.saveDraft(baseNote: empty, draft: emptyDraft), isFalse);
       expect(await repo.getAllNotes(), isEmpty);
     });
 
@@ -219,9 +407,14 @@ void main() {
       var body = 'Nội dung 1';
       final saver = EditorAutoSaver(
         repository: repo,
+        isNewNote: true,
         draftDelay: const Duration(milliseconds: 60),
-        buildSnapshot: (now) =>
-            _makeNote(id: 'auto-1', title: title, bodyText: body, updatedAt: now),
+        buildSnapshot: (now) => _makeNote(
+          id: 'auto-1',
+          title: title,
+          bodyText: body,
+          updatedAt: now,
+        ),
       );
 
       saver.markDirty();
