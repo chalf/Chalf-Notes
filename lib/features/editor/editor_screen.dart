@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
@@ -12,6 +13,16 @@ import '../../data/providers.dart';
 import '../../domain/note.dart';
 import '../../domain/stroke.dart';
 import 'editor_auto_saver.dart';
+import 'history/unified_history.dart';
+import 'text/presets.dart';
+import 'text/rich_text_controller.dart';
+import 'toolbar_bottom/bottom_format_bar.dart';
+
+class _ToggleFormatIntent extends Intent {
+  const _ToggleFormatIntent(this.attribute);
+
+  final Attribute<bool?> attribute;
+}
 
 class EditorScreen extends ConsumerStatefulWidget {
   const EditorScreen({super.key, this.noteId});
@@ -31,6 +42,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   final ScrollController _pageScrollController = ScrollController();
   final ScrollController _editorInternalScrollController = ScrollController();
   final GlobalKey<EditorState> _editorKey = GlobalKey<EditorState>();
+  final _formatBarKey = GlobalKey<BottomFormatBarState>();
   final GlobalKey _viewportKey = GlobalKey();
 
   late String _noteId;
@@ -39,12 +51,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   double _pageWidth = kDefaultPageWidth;
 
   EditorAutoSaver? _autoSaver;
+  UnifiedHistory? _history;
+  RichTextController? _richTextController;
   SaveStatus _saveStatus = SaveStatus.idle;
   bool _isLoading = true;
   bool _isHydrating = false;
   bool _recoveredDraft = false;
   bool _isPopping = false;
-  bool _deletedExplicitly = false;
+  bool _isDeleting = false;
+  bool _deletedSuccessfully = false;
   double _lastKeyboardInset = 0;
   bool _pendingScrollToCaret = false;
 
@@ -94,13 +109,20 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         _quillController = QuillController.basic();
       }
       _lastTitle = _titleController.text;
-      _lastBodyDeltaJson = jsonEncode(
-        _quillController.document.toDelta().toJson(),
-      );
     } finally {
       _isHydrating = false;
       previousController.dispose();
     }
+
+    _history = UnifiedHistory(
+      quillController: _quillController,
+      initialStrokes: _strokes,
+      onDocumentMutated: _onDocumentMutated,
+    );
+    _richTextController = RichTextController(
+      quillController: _quillController,
+      history: _history!,
+    );
 
     _autoSaver = EditorAutoSaver(
       repository: repo,
@@ -163,18 +185,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _autoSaver?.markDirty();
   }
 
-  String _lastBodyDeltaJson = '';
+  void _onDocumentMutated() {
+    if (_isHydrating) return;
+    _autoSaver?.markDirty();
+  }
+
   void _onBodyChanged() {
     if (_isHydrating) return;
     if (_bodyFocusNode.hasFocus) {
       _scheduleEnsureCaretVisible();
-    }
-    final currentJson = jsonEncode(
-      _quillController.document.toDelta().toJson(),
-    );
-    if (currentJson != _lastBodyDeltaJson) {
-      _lastBodyDeltaJson = currentJson;
-      _autoSaver?.markDirty();
     }
   }
 
@@ -230,21 +249,25 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused && !_deletedExplicitly) {
+    if (state == AppLifecycleState.paused &&
+        !_isDeleting &&
+        !_deletedSuccessfully) {
       _autoSaver?.saveOfficial();
     }
   }
 
   Future<void> _handleBackNavigation() async {
-    if (_isPopping) return;
+    if (_formatBarKey.currentState?.closePopup() ?? false) return;
+    // Block both AppBar Back and system Back while deletion is in flight so
+    // the editor stays alive until delete finishes and returns the Undo Note
+    // (BUG-18).
+    if (_isDeleting || _deletedSuccessfully || _isPopping) return;
     _isPopping = true;
-    if (!_deletedExplicitly) {
-      final saver = _autoSaver;
-      if (saver != null) {
-        do {
-          if (!await saver.saveOfficial()) break;
-        } while (mounted && saver.isDirty);
-      }
+    final saver = _autoSaver;
+    if (saver != null) {
+      do {
+        if (!await saver.saveOfficial()) break;
+      } while (mounted && saver.isDirty);
     }
     if (mounted) {
       Navigator.of(context).pop();
@@ -252,12 +275,36 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 
   Future<void> _deleteCurrentNote() async {
-    final repo = ref.read(noteRepositoryProvider);
-    _deletedExplicitly = true;
-    _autoSaver?.cancelTimer();
-    await repo.deleteNote(_noteId);
-    if (mounted) {
-      Navigator.of(context).pop();
+    if (_formatBarKey.currentState?.closePopup() ?? false) return;
+    if (_isDeleting || _deletedSuccessfully || _isPopping) return;
+
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _isDeleting = true);
+
+    try {
+      final saver = _autoSaver;
+      Note? deleted;
+      if (saver != null) {
+        deleted = await saver.deleteNote(_noteId);
+      } else {
+        final repo = ref.read(noteRepositoryProvider);
+        deleted = await repo.getNoteById(_noteId);
+        await repo.deleteNote(_noteId);
+      }
+      _deletedSuccessfully = true;
+      _isPopping = true;
+      if (mounted) {
+        Navigator.of(context).pop<Note?>(deleted);
+      }
+    } catch (_) {
+      // BUG-17: Restore editor interaction on delete failure and inform user.
+      if (mounted) {
+        setState(() => _isDeleting = false);
+        final strings = AppStrings.of(context);
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(strings.deleteFailed)));
+      }
     }
   }
 
@@ -267,6 +314,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _titleController.removeListener(_onTitleChanged);
     _quillController.removeListener(_onBodyChanged);
     _autoSaver?.dispose();
+    _richTextController?.dispose();
+    _history?.dispose();
     _titleController.dispose();
     _quillController.dispose();
     _bodyFocusNode.dispose();
@@ -354,16 +403,51 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           leading: IconButton(
             tooltip: strings.backTooltip,
             icon: const Icon(Icons.arrow_back_rounded),
-            onPressed: _handleBackNavigation,
+            onPressed: _isDeleting ? null : _handleBackNavigation,
           ),
           title: _buildStatusPill(context, strings),
           actions: [
-            if (!_isLoading && widget.noteId != null)
-              IconButton(
-                tooltip: strings.deleteNoteTooltip,
-                icon: const Icon(Icons.delete_outline_rounded),
-                onPressed: _deleteCurrentNote,
+            if (!_isLoading && _history != null)
+              ListenableBuilder(
+                listenable: _history!,
+                builder: (context, _) {
+                  final history = _history!;
+                  return Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: strings.undo,
+                        icon: const Icon(Icons.undo_rounded),
+                        onPressed: (!_isDeleting && history.canUndo)
+                            ? history.undo
+                            : null,
+                      ),
+                      IconButton(
+                        tooltip: strings.redo,
+                        icon: const Icon(Icons.redo_rounded),
+                        onPressed: (!_isDeleting && history.canRedo)
+                            ? history.redo
+                            : null,
+                      ),
+                    ],
+                  );
+                },
               ),
+            if (!_isLoading && widget.noteId != null)
+              _isDeleting
+                  ? const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 14),
+                      child: SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2.2),
+                      ),
+                    )
+                  : IconButton(
+                      tooltip: strings.deleteNoteTooltip,
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      onPressed: _deleteCurrentNote,
+                    ),
             const SizedBox(width: 8),
           ],
         ),
@@ -397,6 +481,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                       children: [
                         TextField(
                           controller: _titleController,
+                          enabled: !_isDeleting,
                           textInputAction: TextInputAction.next,
                           maxLines: null,
                           style: theme.textTheme.headlineSmall?.copyWith(
@@ -433,55 +518,110 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                             scrollable: false,
                             placeholder: strings.bodyHint,
                             padding: const EdgeInsets.only(bottom: 160),
-                            customStyles: DefaultStyles(
-                              paragraph: DefaultTextBlockStyle(
-                                TextStyle(
-                                  fontSize: 16,
-                                  height: 1.6,
-                                  color: theme.colorScheme.onSurface,
-                                ),
-                                HorizontalSpacing.zero,
-                                const VerticalSpacing(4, 4),
-                                VerticalSpacing.zero,
-                                null,
+                            customStyles: buildChalfEditorStyles(theme),
+                            customShortcuts: const <ShortcutActivator, Intent>{
+                              SingleActivator(
+                                LogicalKeyboardKey.keyZ,
+                                control: true,
+                                shift: true,
+                              ): RedoTextIntent(SelectionChangedCause.keyboard),
+                              SingleActivator(
+                                LogicalKeyboardKey.keyZ,
+                                meta: true,
+                                shift: true,
+                              ): RedoTextIntent(SelectionChangedCause.keyboard),
+                              SingleActivator(
+                                LogicalKeyboardKey.keyB,
+                                control: true,
+                              ): _ToggleFormatIntent(Attribute.bold),
+                              SingleActivator(
+                                LogicalKeyboardKey.keyB,
+                                meta: true,
+                              ): _ToggleFormatIntent(Attribute.bold),
+                              SingleActivator(
+                                LogicalKeyboardKey.keyI,
+                                control: true,
+                              ): _ToggleFormatIntent(Attribute.italic),
+                              SingleActivator(
+                                LogicalKeyboardKey.keyI,
+                                meta: true,
+                              ): _ToggleFormatIntent(Attribute.italic),
+                              SingleActivator(
+                                LogicalKeyboardKey.keyU,
+                                control: true,
+                              ): _ToggleFormatIntent(Attribute.underline),
+                              SingleActivator(
+                                LogicalKeyboardKey.keyU,
+                                meta: true,
+                              ): _ToggleFormatIntent(Attribute.underline),
+                            },
+                            customActions: <Type, Action<Intent>>{
+                              UndoTextIntent: CallbackAction<UndoTextIntent>(
+                                onInvoke: (_) {
+                                  _history?.undo();
+                                  return null;
+                                },
                               ),
-                              placeHolder: DefaultTextBlockStyle(
-                                TextStyle(
-                                  fontSize: 16,
-                                  height: 1.6,
-                                  color: theme.colorScheme.outline,
-                                ),
-                                HorizontalSpacing.zero,
-                                const VerticalSpacing(4, 4),
-                                VerticalSpacing.zero,
-                                null,
+                              RedoTextIntent: CallbackAction<RedoTextIntent>(
+                                onInvoke: (_) {
+                                  _history?.redo();
+                                  return null;
+                                },
                               ),
-                            ),
+                              _ToggleFormatIntent:
+                                  CallbackAction<_ToggleFormatIntent>(
+                                    onInvoke: (intent) {
+                                      final rich = _richTextController;
+                                      if (rich == null) return null;
+                                      if (intent.attribute == Attribute.bold) {
+                                        rich.toggleBold();
+                                      } else if (intent.attribute ==
+                                          Attribute.italic) {
+                                        rich.toggleItalic();
+                                      } else if (intent.attribute ==
+                                          Attribute.underline) {
+                                        rich.toggleUnderline();
+                                      } else if (intent.attribute ==
+                                          Attribute.strikeThrough) {
+                                        rich.toggleStrikeThrough();
+                                      }
+                                      return null;
+                                    },
+                                  ),
+                            },
                           ),
                         ),
                       ],
                     ),
                   );
 
-                  return Column(
-                    children: [
-                      Expanded(
-                        key: _viewportKey,
-                        child: SingleChildScrollView(
-                          controller: _pageScrollController,
-                          padding: isWide
-                              ? const EdgeInsets.symmetric(
-                                  horizontal: 24,
-                                  vertical: 16,
-                                )
-                              : EdgeInsets.zero,
-                          child: Align(
-                            alignment: Alignment.topCenter,
-                            child: editorSheet,
+                  return AbsorbPointer(
+                    absorbing: _isDeleting,
+                    child: Column(
+                      children: [
+                        Expanded(
+                          key: _viewportKey,
+                          child: SingleChildScrollView(
+                            controller: _pageScrollController,
+                            padding: isWide
+                                ? const EdgeInsets.symmetric(
+                                    horizontal: 24,
+                                    vertical: 16,
+                                  )
+                                : EdgeInsets.zero,
+                            child: Align(
+                              alignment: Alignment.topCenter,
+                              child: editorSheet,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                        if (_richTextController != null)
+                          BottomFormatBar(
+                            key: _formatBarKey,
+                            controller: _richTextController!,
+                          ),
+                      ],
+                    ),
                   );
                 },
               ),

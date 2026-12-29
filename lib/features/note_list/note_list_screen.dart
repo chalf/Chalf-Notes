@@ -121,7 +121,7 @@ class NoteListScreen extends ConsumerWidget {
                           hasScrollBody: false,
                           child: _EmptyNotesView(
                             strings: strings,
-                            onCreate: () => _openEditor(context),
+                            onCreate: () => _openEditor(context, ref, strings),
                           ),
                         ),
                       ];
@@ -146,8 +146,12 @@ class NoteListScreen extends ConsumerWidget {
                                 note: note,
                                 strings: strings,
                                 isGrid: false,
-                                onTap: () =>
-                                    _openEditor(context, noteId: note.id),
+                                onTap: () => _openEditor(
+                                  context,
+                                  ref,
+                                  strings,
+                                  noteId: note.id,
+                                ),
                                 onDelete: () => _deleteNoteWithUndo(
                                   context,
                                   ref,
@@ -184,8 +188,12 @@ class NoteListScreen extends ConsumerWidget {
                                 note: note,
                                 strings: strings,
                                 isGrid: true,
-                                onTap: () =>
-                                    _openEditor(context, noteId: note.id),
+                                onTap: () => _openEditor(
+                                  context,
+                                  ref,
+                                  strings,
+                                  noteId: note.id,
+                                ),
                                 onDelete: () => _deleteNoteWithUndo(
                                   context,
                                   ref,
@@ -207,7 +215,7 @@ class NoteListScreen extends ConsumerWidget {
         ),
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _openEditor(context),
+        onPressed: () => _openEditor(context, ref, strings),
         icon: const Icon(Icons.edit_outlined),
         label: Text(
           strings.newNote,
@@ -259,12 +267,34 @@ class NoteListScreen extends ConsumerWidget {
     );
   }
 
-  Future<void> _openEditor(BuildContext context, {String? noteId}) async {
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
+  Future<void> _openEditor(
+    BuildContext context,
+    WidgetRef ref,
+    AppStrings strings, {
+    String? noteId,
+  }) async {
+    final deleted = await Navigator.of(context).push<Note?>(
+      MaterialPageRoute<Note?>(
         builder: (_) => EditorScreen(noteId: noteId),
       ),
     );
+    if (deleted != null && context.mounted) {
+      final repo = ref.read(noteRepositoryProvider);
+      final title = _localizedTitle(deleted, strings);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(strings.deletedNoteMessage(title)),
+            action: SnackBarAction(
+              label: strings.undo,
+              onPressed: () {
+                repo.restoreNote(deleted);
+              },
+            ),
+          ),
+        );
+    }
   }
 
   Future<void> _deleteNoteWithUndo(
@@ -310,7 +340,7 @@ class _EmptyNotesView extends StatelessWidget {
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 340),
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
