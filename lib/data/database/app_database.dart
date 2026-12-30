@@ -38,20 +38,28 @@ class AppDatabase extends _$AppDatabase {
       <String, (String, String, bool)>{};
 
   @override
-  int get schemaVersion => 3;
+  int get schemaVersion => 4;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
     onCreate: (m) => m.createAll(),
     onUpgrade: (m, from, to) async {
-      if (from < 3) {
-        // BUG-28 & BUG-35: Rebuild plain_folded using full UAX #29 + NFC
-        // SearchFold for pre-P4 (v1) and early-P4 (v2) notes while preserving
-        // updated_at, created_at, and draft_json.
+      if (from < 4) {
+        // BUG-28, BUG-35, BUG-53 & BUG-60: Rebuild plain_folded using canonical
+        // cell-bounded search text for all pre-v4 notes (both official and
+        // valid drafts) while preserving updated_at, created_at, and draft_json.
         await _rebuildSearchIndexes(onlyWithDraft: false);
       }
     },
     beforeOpen: (details) async {
+      // BUG-73: Atomic recovery receipt store so official notes, new notes,
+      // and drafts share one idempotent confirmation ledger across sessions.
+      await customStatement(
+        'CREATE TABLE IF NOT EXISTS recovery_receipts ('
+        'token TEXT PRIMARY KEY, '
+        'note_id TEXT NOT NULL'
+        ')',
+      );
       // BUG-36: Repair plain_folded for any row carrying a corrupted draft_json
       // (typically 0 rows in normal operation) so official content stays indexed.
       await _rebuildSearchIndexes(onlyWithDraft: true);
@@ -85,8 +93,8 @@ class AppDatabase extends _$AppDatabase {
         }
         final effectiveTitle = useDraft ? draft.title : row.title;
         final effectiveBody = useDraft
-            ? Note.extractPlainTextFromDeltaJson(draft.bodyDeltaJson)
-            : Note.extractPlainTextFromDeltaJson(row.bodyDeltaJson);
+            ? Note.extractSearchTextFromDeltaJson(draft.bodyDeltaJson)
+            : Note.extractSearchTextFromDeltaJson(row.bodyDeltaJson);
         final rebuilt = SearchFold.foldForIndex(
           effectiveTitle,
           effectiveBody,

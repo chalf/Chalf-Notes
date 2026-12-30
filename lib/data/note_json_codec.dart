@@ -105,7 +105,7 @@ class NoteJsonCodec {
     final now = DateTime.now();
     final createdAt = _parseDateTime(decoded['createdAt']) ?? now;
     final updatedAt = _parseDateTime(decoded['updatedAt']) ?? createdAt;
-    final plain = Note.extractPlainTextFromDeltaJson(bodyDeltaJson);
+    final plain = Note.extractSearchTextFromDeltaJson(bodyDeltaJson);
 
     return Note(
       id: decoded['id'] as String? ?? '',
@@ -127,6 +127,8 @@ class NoteJsonCodec {
       'strokes': draft.strokes.map((s) => s.toJson()).toList(),
       'pageWidth': draft.pageWidth,
       'savedAt': draft.savedAt.toUtc().toIso8601String(),
+      if (draft.confirmedRecoveryTokens.isNotEmpty)
+        'confirmedRecoveryTokens': draft.confirmedRecoveryTokens.toList(),
     };
     return jsonEncode(map);
   }
@@ -424,6 +426,16 @@ class NoteJsonCodec {
       final savedAt = _parseDateTime(decodedObj['savedAt']);
       if (savedAt == null) return null;
 
+      final confirmedTokens = <String>{};
+      final rawTokens = decodedObj['confirmedRecoveryTokens'];
+      if (rawTokens is List) {
+        for (final token in rawTokens) {
+          if (token is String && token.isNotEmpty) {
+            confirmedTokens.add(token);
+          }
+        }
+      }
+
       return NoteDraft(
         title: rawTitle,
         bodyDeltaJson: bodyDeltaJson,
@@ -434,6 +446,7 @@ class NoteJsonCodec {
         ),
         pageWidth: rawPageWidth.toDouble(),
         savedAt: savedAt,
+        confirmedRecoveryTokens: confirmedTokens,
       );
     } catch (_) {
       return null;
@@ -480,13 +493,13 @@ class NoteJsonCodec {
       if (draft != null) {
         return (
           draft.title,
-          Note.extractPlainTextFromDeltaJson(draft.bodyDeltaJson),
+          Note.extractSearchTextFromDeltaJson(draft.bodyDeltaJson),
         );
       }
     }
     return (
       officialTitle,
-      Note.extractPlainTextFromDeltaJson(officialBodyDeltaJson),
+      Note.extractSearchTextFromDeltaJson(officialBodyDeltaJson),
     );
   }
 

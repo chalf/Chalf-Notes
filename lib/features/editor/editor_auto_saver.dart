@@ -33,6 +33,7 @@ class EditorAutoSaver {
     required this.buildSnapshot,
     this.draftDelay = const Duration(seconds: 10),
     this.onStatusChanged,
+    this.readConfirmedRecoveryTokens,
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
@@ -40,6 +41,7 @@ class EditorAutoSaver {
   final NoteSnapshotBuilder buildSnapshot;
   final Duration draftDelay;
   final void Function(SaveStatus status)? onStatusChanged;
+  final Set<String> Function()? readConfirmedRecoveryTokens;
   final DateTime Function() _clock;
 
   Timer? _draftTimer;
@@ -87,6 +89,72 @@ class EditorAutoSaver {
     _setStatus(SaveStatus.draftSaved);
   }
 
+  /// Cancels any pending debounce timer and persists the current draft
+  /// immediately. Returns `true` only when SQLite confirmed the write (BUG-67).
+  /// Re-arms the draft timer if persistence fails while the note is still dirty.
+  Future<bool> flushDraftNow() async {
+    cancelTimer();
+    final saved = await saveDraft();
+    if (!saved && _isDirty && !_blocksSaves) {
+      _scheduleDraftTimer();
+    }
+    return saved;
+  }
+
+  /// Persists an explicit candidate [snapshot] as a draft BEFORE committing
+  /// unconfirmed edits into the live editor (BUG-71, BUG-73, BUG-74).
+  ///
+  /// Returns `true` only when SQLite confirmed the write. On any failure
+  /// (returning `false` OR throwing an exception), leaves `_isDirty` untouched
+  /// and re-arms the 10-second draft timer when the editor still has unsaved
+  /// changes so user text edits are never lost.
+  Future<bool> flushDraftSnapshotNow(
+    Note snapshot, {
+    Set<String> confirmedRecoveryTokens = const <String>{},
+  }) async {
+    cancelTimer();
+    while (_inFlight != null) {
+      await _inFlight;
+    }
+    if (_blocksSaves) return false;
+    final completer = Completer<void>();
+    _inFlight = completer.future;
+    try {
+      final now = _clock();
+      final draft = NoteDraft(
+        title: snapshot.title,
+        bodyDeltaJson: snapshot.bodyDeltaJson,
+        strokes: snapshot.strokes,
+        pageWidth: snapshot.pageWidth,
+        savedAt: now,
+        confirmedRecoveryTokens: confirmedRecoveryTokens,
+      );
+      var saved = false;
+      try {
+        saved = await repository.saveDraft(
+          baseNote: snapshot,
+          draft: draft,
+        );
+      } catch (_) {
+        saved = false;
+      }
+      if (saved) {
+        _hasPendingDraft = true;
+        if (!_isDisposed) {
+          _setStatus(SaveStatus.draftSaved);
+        }
+      } else if (_isDirty && !_blocksSaves) {
+        _scheduleDraftTimer();
+      }
+      return saved;
+    } finally {
+      completer.complete();
+      if (_inFlight == completer.future) {
+        _inFlight = null;
+      }
+    }
+  }
+
   Future<bool> saveDraft() async {
     while (_inFlight != null) {
       await _inFlight;
@@ -104,6 +172,8 @@ class EditorAutoSaver {
         strokes: snapshot.strokes,
         pageWidth: snapshot.pageWidth,
         savedAt: now,
+        confirmedRecoveryTokens:
+            readConfirmedRecoveryTokens?.call() ?? const <String>{},
       );
       final bool saved;
       try {

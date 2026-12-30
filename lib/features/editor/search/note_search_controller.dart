@@ -7,31 +7,59 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_quill/quill_delta.dart';
 
+import '../../../domain/embeds.dart';
 import '../../../domain/search_fold.dart';
+
+/// Describes a table embed's position and data for in-note search (BUG-53).
+class TableSearchSource {
+  const TableSearchSource({required this.embedOffset, required this.table});
+
+  final int embedOffset;
+  final TableEmbedData table;
+}
 
 /// A single search hit inside a note.
 ///
 /// Supports pure title hits (`titleRange != null`), pure body hits
-/// (`bodyRange != null`), and cross-boundary hits spanning the end of the title
-/// into the start of the body (`titleRange != null && bodyRange != null`) so
-/// that in-note search matches the unified `title + "\n" + body` DB index 100%
-/// (R10, BUG-24).
+/// (`bodyRange != null`), cross-boundary hits spanning the end of the title
+/// into the start of the body (`titleRange != null && bodyRange != null`),
+/// and table-cell hits (`isTableCell == true`) so in-note search matches the
+/// unified DB index 100% (R10, BUG-24, BUG-53).
 class NoteSearchHit {
-  const NoteSearchHit({this.titleRange, this.bodyRange});
+  const NoteSearchHit({
+    this.titleRange,
+    this.bodyRange,
+    this.tableEmbedOffset,
+    this.tableRow,
+    this.tableCol,
+    this.cellRange,
+  });
 
   final TextRange? titleRange;
   final TextRange? bodyRange;
+  final int? tableEmbedOffset;
+  final int? tableRow;
+  final int? tableCol;
+  final TextRange? cellRange;
 
   bool get hasTitle => titleRange != null && !titleRange!.isCollapsed;
   bool get hasBody => bodyRange != null && !bodyRange!.isCollapsed;
+  bool get isTableCell =>
+      tableEmbedOffset != null &&
+      tableRow != null &&
+      tableCol != null &&
+      cellRange != null &&
+      !cellRange!.isCollapsed;
 
   int combinedStart(int titleLength) {
     if (titleRange != null) return titleRange!.start;
+    if (isTableCell) return titleLength + 1 + tableEmbedOffset!;
     return titleLength + 1 + (bodyRange?.start ?? 0);
   }
 
   int combinedEnd(int titleLength) {
     if (bodyRange != null) return titleLength + 1 + bodyRange!.end;
+    if (isTableCell) return titleLength + 1 + tableEmbedOffset! + 1;
     return titleRange?.end ?? 0;
   }
 
@@ -39,14 +67,25 @@ class NoteSearchHit {
   bool operator ==(Object other) =>
       other is NoteSearchHit &&
       other.titleRange == titleRange &&
-      other.bodyRange == bodyRange;
+      other.bodyRange == bodyRange &&
+      other.tableEmbedOffset == tableEmbedOffset &&
+      other.tableRow == tableRow &&
+      other.tableCol == tableCol &&
+      other.cellRange == cellRange;
 
   @override
-  int get hashCode => Object.hash(titleRange, bodyRange);
+  int get hashCode => Object.hash(
+    titleRange,
+    bodyRange,
+    tableEmbedOffset,
+    tableRow,
+    tableCol,
+    cellRange,
+  );
 
   @override
   String toString() =>
-      'NoteSearchHit(title: $titleRange, body: $bodyRange)';
+      'NoteSearchHit(title: $titleRange, body: $bodyRange, table: $tableEmbedOffset@$tableRow:$tableCol $cellRange)';
 }
 
 class _FoldAndSearchInput {
@@ -139,6 +178,7 @@ _FoldAndSearchOutput _foldAndSearchTask(_FoldAndSearchInput input) {
 class NoteSearchController extends ChangeNotifier {
   NoteSearchController({
     required this.readSnapshot,
+    this.readTables,
     this.debounceDuration = const Duration(milliseconds: 150),
     this.crossLines = true,
     this.isolateThresholdChars = defaultIsolateThresholdChars,
@@ -146,6 +186,11 @@ class NoteSearchController extends ChangeNotifier {
 
   /// Returns the current `(title, bodyPlain)` snapshot without mutating state.
   final (String, String) Function() readSnapshot;
+
+  /// Optional callback returning all table embeds and their document offsets
+  /// so in-note search finds matches inside table cells in document order
+  /// (BUG-53).
+  final List<TableSearchSource> Function()? readTables;
   final Duration debounceDuration;
   final bool crossLines;
   final int isolateThresholdChars;
@@ -631,10 +676,14 @@ class NoteSearchController extends ChangeNotifier {
           q,
           crossLines: crossLines,
         );
-        final hits = _mapMatchesToHits(
+        final hits = _mergeTableHits(
           titleLength: titleSnapshot.length,
-          bodyLength: bodySnapshot.length,
-          matches: matches,
+          baseHits: _mapMatchesToHits(
+            titleLength: titleSnapshot.length,
+            bodyLength: bodySnapshot.length,
+            matches: matches,
+          ),
+          query: q,
         );
         _applyResults(
           gen: gen,
@@ -678,7 +727,11 @@ class NoteSearchController extends ChangeNotifier {
               gen: gen,
               titleSnapshot: titleSnapshot,
               bodySnapshot: bodySnapshot,
-              hits: output.hits,
+              hits: _mergeTableHits(
+                titleLength: titleSnapshot.length,
+                baseHits: output.hits,
+                query: q,
+              ),
               preserveIndex: preserveIndex,
             );
           }
@@ -707,12 +760,15 @@ class NoteSearchController extends ChangeNotifier {
       _cachedTitle = titleSnapshot;
       _cachedBody = bodySnapshot;
       _cachedFolded = output.foldedText;
-
       _applyResults(
         gen: gen,
         titleSnapshot: titleSnapshot,
         bodySnapshot: bodySnapshot,
-        hits: output.hits,
+        hits: _mergeTableHits(
+          titleLength: titleSnapshot.length,
+          baseHits: output.hits,
+          query: q,
+        ),
         preserveIndex: preserveIndex,
       );
     }
@@ -722,6 +778,71 @@ class NoteSearchController extends ChangeNotifier {
     } else {
       _debounceTimer = Timer(debounceDuration, () => unawaited(run()));
     }
+  }
+
+  /// Searches all table cells and merges table hits with title/body hits in
+  /// exact document reading order without shifting body coordinates (BUG-53).
+  List<NoteSearchHit> _mergeTableHits({
+    required int titleLength,
+    required List<NoteSearchHit> baseHits,
+    required String query,
+  }) {
+    final tableReader = readTables;
+    if (tableReader == null) return baseHits;
+    final tables = tableReader();
+    if (tables.isEmpty) return baseHits;
+
+    final tableHits = <NoteSearchHit>[];
+    for (final src in tables) {
+      final table = src.table;
+      for (var r = 0; r < table.rows; r++) {
+        for (var c = 0; c < table.cols; c++) {
+          final cellText = table.cellAt(r, c).effectiveText;
+          if (cellText.isEmpty) continue;
+          final matches = SearchFold.findPhrase(
+            cellText,
+            query,
+            crossLines: crossLines,
+          );
+          for (final m in matches) {
+            tableHits.add(
+              NoteSearchHit(
+                tableEmbedOffset: src.embedOffset,
+                tableRow: r,
+                tableCol: c,
+                cellRange: TextRange(start: m.start, end: m.end),
+              ),
+            );
+          }
+        }
+      }
+    }
+    if (tableHits.isEmpty) return baseHits;
+    if (baseHits.isEmpty) return tableHits;
+
+    // Merge both sorted lists in exact document order:
+    // combinedStart(titleLength) orders title -> body before table -> table
+    // cells (already ordered by embedOffset, row, col, cellStart) -> body after
+    // table.
+    final merged = <NoteSearchHit>[];
+    var bi = 0;
+    var ti = 0;
+    while (bi < baseHits.length && ti < tableHits.length) {
+      final bPos = baseHits[bi].combinedStart(titleLength);
+      final tPos = tableHits[ti].combinedStart(titleLength);
+      if (bPos <= tPos) {
+        merged.add(baseHits[bi++]);
+      } else {
+        merged.add(tableHits[ti++]);
+      }
+    }
+    while (bi < baseHits.length) {
+      merged.add(baseHits[bi++]);
+    }
+    while (ti < tableHits.length) {
+      merged.add(tableHits[ti++]);
+    }
+    return merged;
   }
 
   void _applyResults({

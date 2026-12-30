@@ -192,6 +192,19 @@ class AppStrings {
   String get tableCellBg => isVietnamese ? 'Màu nền ô' : 'Cell color';
   String get tableDelete => isVietnamese ? 'Xóa bảng' : 'Delete table';
   String get tableCellHint => isVietnamese ? 'Nhập...' : 'Type...';
+  String get lostMediaDialogTitle =>
+      isVietnamese ? 'Khôi phục ảnh chưa chèn' : 'Recover pending photos';
+  String lostMediaDialogBody(int count) => isVietnamese
+      ? 'Có $count ảnh từ lần chụp/chọn trước chưa được chèn vào ghi chú gốc. Bạn muốn xử lý thế nào?'
+      : 'There ${count == 1 ? 'is 1 photo' : 'are $count photos'} from a previous picker session. What would you like to do?';
+  String get lostMediaInsertHere =>
+      isVietnamese ? 'Chèn vào ghi chú này' : 'Insert into this note';
+  String get lostMediaInsertOriginal =>
+      isVietnamese ? 'Chèn vào ghi chú gốc' : 'Insert into original note';
+  String get lostMediaInsertNewNote =>
+      isVietnamese ? 'Tạo ghi chú mới' : 'Create new note';
+  String get lostMediaLater => isVietnamese ? 'Để sau' : 'Later';
+  String get lostMediaDiscard => isVietnamese ? 'Bỏ qua' : 'Discard';
 
   // Settings
   String get settingsTitle => isVietnamese ? 'Cài đặt' : 'Settings';

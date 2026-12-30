@@ -195,6 +195,25 @@ class AudioEmbedData {
   }
 }
 
+/// Extracts plain text from a Quill Delta JSON string (dropping the single
+/// trailing newline that Quill appends to every document).
+String? tryExtractPlainTextFromDeltaJson(String deltaJson) {
+  try {
+    final decoded = jsonDecode(deltaJson);
+    if (decoded is! List || decoded.isEmpty) return null;
+    final buffer = StringBuffer();
+    for (final op in decoded) {
+      if (op is! Map || op['insert'] is! String) return null;
+      buffer.write(op['insert'] as String);
+    }
+    final raw = buffer.toString();
+    if (!raw.endsWith('\n')) return null;
+    return raw.substring(0, raw.length - 1);
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Single cell inside a [TableEmbedData].
 class TableCellData {
   const TableCellData({
@@ -216,6 +235,17 @@ class TableCellData {
   /// One of `'left'`, `'center'`, `'right'`.
   final String align;
 
+  /// Canonical plain text matching what the cell displays (BUG-60):
+  /// when a valid [deltaJson] is present, text is derived from the Delta using
+  /// the same trailing-newline stripping rule as the editor.
+  String get effectiveText {
+    if (deltaJson != null) {
+      final fromDelta = tryExtractPlainTextFromDeltaJson(deltaJson!);
+      if (fromDelta != null) return fromDelta;
+    }
+    return text;
+  }
+
   TableCellData copyWith({
     String? text,
     String? deltaJson,
@@ -233,7 +263,7 @@ class TableCellData {
   }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
-    'text': text,
+    'text': effectiveText,
     if (deltaJson != null) 'delta': deltaJson,
     if (bg != null) 'bg': bg,
     if (align != 'left') 'align': align,
@@ -244,19 +274,12 @@ class TableCellData {
     final text = raw['text'];
     if (text is! String) return null;
     final delta = raw['delta'];
+    String resolvedText = text;
     if (delta != null) {
       if (delta is! String || delta.isEmpty) return null;
-      try {
-        final decoded = jsonDecode(delta);
-        if (decoded is! List || decoded.isEmpty) return null;
-        for (final op in decoded) {
-          if (op is! Map || op['insert'] is! String) return null;
-        }
-        final lastInsert = (decoded.last as Map)['insert'] as String;
-        if (!lastInsert.endsWith('\n')) return null;
-      } catch (_) {
-        return null;
-      }
+      final fromDelta = tryExtractPlainTextFromDeltaJson(delta);
+      if (fromDelta == null) return null;
+      resolvedText = fromDelta;
     }
     final bg = raw['bg'];
     if (bg != null && (bg is! String || !_isValidHexColor(bg))) return null;
@@ -268,7 +291,7 @@ class TableCellData {
       return null;
     }
     return TableCellData(
-      text: text,
+      text: resolvedText,
       deltaJson: delta as String?,
       bg: bg as String?,
       align: (align as String?) ?? 'left',
@@ -442,15 +465,39 @@ class TableEmbedData {
     cells: cells,
   );
 
-  /// Extracts cell text separated by spaces/newlines so P4 search (`plain_folded`)
-  /// and note list previews include table content.
+  /// Non-whitespace unit separator placed between table cells in search
+  /// indexes so phrases cannot match across separate cells (BUG-53).
+  static const String searchCellSeparator = '\u001F';
+
+  /// Extracts cell text separated by [searchCellSeparator] for search indexing
+  /// so repository search and in-note search enforce identical cell boundaries
+  /// (BUG-53, BUG-60).
+  String extractSearchText() {
+    final buffer = StringBuffer();
+    for (var r = 0; r < cells.length; r++) {
+      final row = cells[r];
+      for (var c = 0; c < row.length; c++) {
+        final t = row[c].effectiveText.trim();
+        if (t.isEmpty) continue;
+        if (buffer.isNotEmpty) {
+          buffer.write(searchCellSeparator);
+        }
+        buffer.write(t);
+      }
+    }
+    return buffer.toString();
+  }
+
+  /// Extracts cell text separated by spaces/newlines for human-readable
+  /// previews and note titles (always using canonical
+  /// [TableCellData.effectiveText], BUG-60).
   String extractPlainText() {
     final buffer = StringBuffer();
     for (var r = 0; r < cells.length; r++) {
       final row = cells[r];
       var wroteInRow = false;
       for (var c = 0; c < row.length; c++) {
-        final t = row[c].text.trim();
+        final t = row[c].effectiveText.trim();
         if (t.isEmpty) continue;
         if (wroteInRow) {
           buffer.write(' ');

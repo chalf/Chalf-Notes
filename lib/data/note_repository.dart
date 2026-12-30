@@ -158,7 +158,7 @@ class NoteRepository {
       if (!useDraft) {
         return SearchFold.hasMatchInNote(
           title: row.title,
-          bodyPlain: Note.extractPlainTextFromDeltaJson(row.bodyDeltaJson),
+          bodyPlain: Note.extractSearchTextFromDeltaJson(row.bodyDeltaJson),
           query: rawQuery,
         );
       }
@@ -179,7 +179,7 @@ class NoteRepository {
     if (row == null || row.draftJson == null) return;
     if (NoteJsonCodec.tryDecodeDraft(row.draftJson) != null) return;
 
-    final officialBody = Note.extractPlainTextFromDeltaJson(row.bodyDeltaJson);
+    final officialBody = Note.extractSearchTextFromDeltaJson(row.bodyDeltaJson);
     final rebuilt = SearchFold.foldForIndex(row.title, officialBody);
     if (rebuilt != row.plainFolded) {
       await (_db.update(_db.notes)..where((t) => t.id.equals(id))).write(
@@ -210,10 +210,49 @@ class NoteRepository {
     return row != null;
   }
 
+  /// Returns the subset of [tokens] already recorded in SQLite
+  /// `recovery_receipts` (BUG-73).
+  Future<Set<String>> getConfirmedRecoveryTokens(
+    Iterable<String> tokens,
+  ) async {
+    final list = tokens.where((t) => t.isNotEmpty).toSet().toList();
+    if (list.isEmpty) return const <String>{};
+    final placeholders = List<String>.filled(list.length, '?').join(', ');
+    final rows = await _db
+        .customSelect(
+          'SELECT token FROM recovery_receipts WHERE token IN ($placeholders)',
+          variables: list.map((t) => Variable<String>(t)).toList(),
+        )
+        .get();
+    return rows.map((r) => r.read<String>('token')).toSet();
+  }
+
+  Future<void> _recordRecoveryReceipts(
+    String noteId,
+    Set<String> tokens,
+  ) async {
+    for (final token in tokens) {
+      if (token.isEmpty) continue;
+      await _db.customStatement(
+        'INSERT OR IGNORE INTO recovery_receipts (token, note_id) VALUES (?, ?)',
+        <Object?>[token, noteId],
+      );
+    }
+  }
+
   /// Official save: persists full note content and clears any pending draft.
   /// Refuses to create a brand-new database record for an empty note, and
   /// refuses invalid Deltas or strokes (BUG-38).
-  Future<bool> saveNote(Note note) async {
+  Future<bool> saveNote(Note note) {
+    return saveNoteWithRecoveryReceipts(note, const <String>{});
+  }
+
+  /// Official save that atomically records [confirmedRecoveryTokens] inside
+  /// `recovery_receipts` in the same SQLite transaction (BUG-73).
+  Future<bool> saveNoteWithRecoveryReceipts(
+    Note note,
+    Set<String> confirmedRecoveryTokens,
+  ) async {
     if (!NoteJsonCodec.isValidNoteForSave(note)) {
       return false;
     }
@@ -222,10 +261,17 @@ class NoteRepository {
       return false;
     }
 
-    final plain = note.bodyPlainText;
+    final plain = Note.extractSearchTextFromDeltaJson(note.bodyDeltaJson);
     final folded = NoteJsonCodec.foldPlainText(note.title, plain);
     final official = note.copyWith(plainFolded: folded, clearDraft: true);
-    await _db.into(_db.notes).insertOnConflictUpdate(_toRow(official));
+    if (confirmedRecoveryTokens.isEmpty) {
+      await _db.into(_db.notes).insertOnConflictUpdate(_toRow(official));
+    } else {
+      await _db.transaction(() async {
+        await _db.into(_db.notes).insertOnConflictUpdate(_toRow(official));
+        await _recordRecoveryReceipts(note.id, confirmedRecoveryTokens);
+      });
+    }
     _draftValidityCache.remove(note.id);
     _db.initialValidatedDrafts.remove(note.id);
     return true;
@@ -274,7 +320,7 @@ class NoteRepository {
       return false;
     }
 
-    final draftPlain = Note.extractPlainTextFromDeltaJson(draft.bodyDeltaJson);
+    final draftPlain = Note.extractSearchTextFromDeltaJson(draft.bodyDeltaJson);
     final isDraftEmpty =
         draft.title.trim().isEmpty &&
         draftPlain.trim().isEmpty &&
@@ -298,15 +344,31 @@ class NoteRepository {
           ? NoteJsonCodec.foldPlainText(draft.title, draftPlain)
           : NoteJsonCodec.foldPlainText(
               existingRow.title,
-              Note.extractPlainTextFromDeltaJson(existingRow.bodyDeltaJson),
+              Note.extractSearchTextFromDeltaJson(existingRow.bodyDeltaJson),
             );
-      await (_db.update(_db.notes)..where((t) => t.id.equals(baseNote.id)))
-          .write(
-            NotesCompanion(
-              draftJson: Value(encodedDraft),
-              plainFolded: Value(folded),
-            ),
+      if (draft.confirmedRecoveryTokens.isEmpty) {
+        await (_db.update(_db.notes)..where((t) => t.id.equals(baseNote.id)))
+            .write(
+              NotesCompanion(
+                draftJson: Value(encodedDraft),
+                plainFolded: Value(folded),
+              ),
+            );
+      } else {
+        await _db.transaction(() async {
+          await (_db.update(_db.notes)..where((t) => t.id.equals(baseNote.id)))
+              .write(
+                NotesCompanion(
+                  draftJson: Value(encodedDraft),
+                  plainFolded: Value(folded),
+                ),
+              );
+          await _recordRecoveryReceipts(
+            baseNote.id,
+            draft.confirmedRecoveryTokens,
           );
+        });
+      }
       final entry = (encodedDraft, existingRow.bodyDeltaJson, officialReadable);
       _draftValidityCache[baseNote.id] = entry;
       _db.initialValidatedDrafts[baseNote.id] = entry;
@@ -316,21 +378,28 @@ class NoteRepository {
     // First auto-save of a new non-empty note: create the row with draftJson
     // so content is recoverable if the app is killed before official save.
     final folded = NoteJsonCodec.foldPlainText(draft.title, draftPlain);
-    await _db
-        .into(_db.notes)
-        .insert(
-          NotesCompanion(
-            id: Value(baseNote.id),
-            title: Value(draft.title),
-            bodyDeltaJson: Value(draft.bodyDeltaJson),
-            strokesJson: Value(NoteJsonCodec.encodeStrokes(draft.strokes)),
-            pageWidth: Value(draft.pageWidth),
-            plainFolded: Value(folded),
-            createdAt: Value(baseNote.createdAt),
-            updatedAt: Value(draft.savedAt),
-            draftJson: Value(encodedDraft),
-          ),
+    final newRow = NotesCompanion(
+      id: Value(baseNote.id),
+      title: Value(draft.title),
+      bodyDeltaJson: Value(draft.bodyDeltaJson),
+      strokesJson: Value(NoteJsonCodec.encodeStrokes(draft.strokes)),
+      pageWidth: Value(draft.pageWidth),
+      plainFolded: Value(folded),
+      createdAt: Value(baseNote.createdAt),
+      updatedAt: Value(draft.savedAt),
+      draftJson: Value(encodedDraft),
+    );
+    if (draft.confirmedRecoveryTokens.isEmpty) {
+      await _db.into(_db.notes).insert(newRow);
+    } else {
+      await _db.transaction(() async {
+        await _db.into(_db.notes).insert(newRow);
+        await _recordRecoveryReceipts(
+          baseNote.id,
+          draft.confirmedRecoveryTokens,
         );
+      });
+    }
     final entry = (encodedDraft, draft.bodyDeltaJson, true);
     _draftValidityCache[baseNote.id] = entry;
     _db.initialValidatedDrafts[baseNote.id] = entry;

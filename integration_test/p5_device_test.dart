@@ -12,6 +12,7 @@ import 'package:chalf_notes/data/providers.dart';
 import 'package:chalf_notes/features/editor/media/media_picker_service.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart' show QuillEditor;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -129,6 +130,19 @@ void main() {
       // Open a new note
       await tester.tap(find.byType(FloatingActionButton));
       await tester.pumpAndSettle();
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (find.byKey(const Key('editor_insert_button')).evaluate().isEmpty &&
+          DateTime.now().isBefore(deadline)) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(
+        find.byKey(const Key('editor_insert_button')),
+        findsOneWidget,
+        reason:
+            'Editor did not become ready after tapping FAB '
+            '(QuillEditor count=${find.byType(QuillEditor).evaluate().length}, '
+            'FAB count=${find.byType(FloatingActionButton).evaluate().length})',
+      );
 
       // 1. Insert 2 gallery images -> 1 Undo removes both, 1 Redo restores both
       picker.nextImages = <PickedMediaFile>[
@@ -281,6 +295,22 @@ void main() {
 
       final matches = await repo.searchNotes('bảng kiểm thử p5');
       expect(matches.length, 1);
+
+      // 5. Verify native Kotlin/Swift system clipboard channel responds cleanly
+      //    and treats a plain URL string as non-image.
+      await Clipboard.setData(
+        const ClipboardData(text: 'https://example.com/pic.png'),
+      );
+      const clipChannel = MethodChannel('com.chalf.notes/system_clipboard');
+      final hasImage = await clipChannel.invokeMethod<bool>(
+        'hasClipboardImage',
+      );
+      expect(hasImage, isFalse);
+      final readResult = await clipChannel.invokeMethod<Map<Object?, Object?>>(
+        'readClipboardImage',
+      );
+      expect(readResult?['status'], 'none');
+
       expect(tester.takeException(), isNull);
     },
   );

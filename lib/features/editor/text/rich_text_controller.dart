@@ -2,6 +2,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_quill/quill_delta.dart';
 
@@ -177,11 +178,21 @@ class RichTextController extends ChangeNotifier {
   late RichTextFormatState _state;
   RichTextFormatState get formatState => _state;
 
+  bool _disposed = false;
+
   void _onQuillChanged() {
     final next = _computeState();
     if (next != _state) {
       _state = next;
-      notifyListeners();
+      final phase = SchedulerBinding.instance.schedulerPhase;
+      if (phase == SchedulerPhase.persistentCallbacks ||
+          phase == SchedulerPhase.midFrameMicrotasks) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!_disposed) notifyListeners();
+        });
+      } else {
+        notifyListeners();
+      }
     }
   }
 
@@ -680,6 +691,7 @@ class RichTextController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     quillController.removeListener(_onQuillChanged);
     super.dispose();
   }

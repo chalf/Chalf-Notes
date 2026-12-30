@@ -14,9 +14,11 @@ import 'package:chalf_notes/domain/embeds.dart';
 import 'package:chalf_notes/domain/note.dart';
 import 'package:chalf_notes/features/editor/media/audio_player_adapter.dart';
 import 'package:chalf_notes/features/editor/media/media_picker_service.dart';
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_quill/flutter_quill.dart' show Attribute, QuillEditor;
+import 'package:flutter_quill/flutter_quill.dart'
+    show Attribute, ChangeSource, QuillEditor;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -592,9 +594,12 @@ void main() {
         await tester.pumpWidget(buildApp());
         await tester.pumpAndSettle();
 
-        // Open new note -> retrieveLostCameraImages() automatically inserts recovered photo
+        // Open new note -> BUG-55: unknown owner prompts user instead of
+        // silently attaching; choosing "Insert into this note" inserts photo.
         await tester.tap(find.byType(FloatingActionButton));
         await tester.pumpAndSettle();
+        expect(find.byKey(const Key('lost_media_here_button')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('lost_media_here_button')));
         await flushFileIo(tester);
 
         expect(find.byKey(const Key('image_embed_view')), findsOneWidget);
@@ -840,11 +845,12 @@ void main() {
         await tester.pumpAndSettle();
 
         // 1. First cell (0, 0) is automatically focused immediately on creation
-        FocusNode cellFocus(int r, int c) => tester
-            .widget<QuillEditor>(find.byKey(Key('table_cell_${r}_$c')))
-            .focusNode;
+        FocusNode? cellFocus(int r, int c) {
+          final w = tester.widget(find.byKey(Key('table_cell_${r}_$c')));
+          return w is QuillEditor ? w.focusNode : null;
+        }
 
-        expect(cellFocus(0, 0).hasPrimaryFocus, isTrue);
+        expect(cellFocus(0, 0)?.hasPrimaryFocus, isTrue);
         expect(
           tester
               .widget<QuillEditor>(find.byType(QuillEditor).first)
@@ -867,8 +873,9 @@ void main() {
         await tester.tap(find.byKey(const Key('table_cell_1_1')));
         await tester.pumpAndSettle();
 
-        expect(cellFocus(1, 1).hasPrimaryFocus, isTrue);
-        expect(cellFocus(0, 0).hasPrimaryFocus, isFalse);
+        expect(cellFocus(1, 1)?.hasPrimaryFocus, isTrue);
+        // Inactive cell (0, 0) renders as lightweight RichText (PERF-8)
+        expect(cellFocus(0, 0), isNull);
         expect(
           tester
               .widget<QuillEditor>(find.byType(QuillEditor).first)
@@ -880,16 +887,16 @@ void main() {
         // Single tap on outer cell box padding of (2, 0) also focuses immediately
         await tester.tap(find.byKey(const Key('table_cell_box_2_0')));
         await tester.pumpAndSettle();
-        expect(cellFocus(2, 0).hasPrimaryFocus, isTrue);
+        expect(cellFocus(2, 0)?.hasPrimaryFocus, isTrue);
 
         // Focus outer title field, then tap (0, 1) ONCE -> focuses (0, 1) in 1 tap
         await tester.tap(find.byType(TextField).first);
         await tester.pumpAndSettle();
-        expect(cellFocus(2, 0).hasPrimaryFocus, isFalse);
+        expect(cellFocus(2, 0)?.hasPrimaryFocus, isNot(true));
 
         await tester.tap(find.byKey(const Key('table_cell_0_1')));
         await tester.pumpAndSettle();
-        expect(cellFocus(0, 1).hasPrimaryFocus, isTrue);
+        expect(cellFocus(0, 1)?.hasPrimaryFocus, isTrue);
         expect(
           tester
               .widget<QuillEditor>(find.byType(QuillEditor).first)
@@ -980,6 +987,847 @@ void main() {
         expect(savedTable.cellAt(0, 0).deltaJson, contains('"underline":true'));
         expect(savedTable.cellAt(0, 0).deltaJson, contains('"strike":true'));
         expect(savedTable.cellAt(0, 0).deltaJson, contains('#DC2626'));
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 10));
+      },
+    );
+
+    testWidgets(
+      'BUG-57, BUG-58 & BUG-59: Undo at 20ms keeps table, delete at 20ms + Undo restores text, single Undo removes Bold',
+      (tester) async {
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 10));
+        });
+
+        await tester.pumpWidget(buildApp());
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(FloatingActionButton));
+        await tester.pumpAndSettle();
+
+        // Insert 3x3 table
+        await tester.tap(find.byKey(const Key('editor_insert_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('insert_table_action')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('table_insert_confirm_button')));
+        await tester.pumpAndSettle();
+
+        // BUG-57: Type 'needle' and tap Undo at 20ms -> table stays, cell empty
+        QuillEditor activeCell() =>
+            tester.widget<QuillEditor>(find.byKey(const Key('table_cell_0_0')));
+        activeCell().controller.replaceText(
+          0,
+          0,
+          'needle',
+          const TextSelection.collapsed(offset: 6),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('table_embed_container')), findsOneWidget);
+        expect(activeCell().controller.document.toPlainText().trim(), isEmpty);
+
+        // Redo restores 'needle'
+        await tester.tap(find.byIcon(Icons.redo_rounded));
+        await tester.pumpAndSettle();
+        expect(activeCell().controller.document.toPlainText().trim(), 'needle');
+
+        // BUG-59: Select 'needle', wait 250ms, tap Bold, wait 500ms, 1 Undo removes Bold
+        await tester.pump(const Duration(milliseconds: 250));
+        activeCell().controller.updateSelection(
+          const TextSelection(baseOffset: 0, extentOffset: 6),
+          ChangeSource.local,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.format_bold_rounded));
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pumpAndSettle();
+        expect(
+          activeCell().controller.getSelectionStyle().attributes.containsKey(
+            Attribute.bold.key,
+          ),
+          isTrue,
+        );
+
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        expect(activeCell().controller.document.toPlainText().trim(), 'needle');
+        expect(
+          jsonEncode(activeCell().controller.document.toDelta().toJson()),
+          isNot(contains('"bold":true')),
+        );
+
+        // 1 Redo re-enables Bold
+        await tester.tap(find.byIcon(Icons.redo_rounded));
+        await tester.pumpAndSettle();
+        expect(
+          jsonEncode(activeCell().controller.document.toDelta().toJson()),
+          contains('"bold":true'),
+        );
+
+        // BUG-58: Type 'fresh' in cell (0, 0), delete table at 20ms, Undo -> Redo -> Undo
+        activeCell().controller.replaceText(
+          0,
+          activeCell().controller.document.length - 1,
+          'fresh',
+          const TextSelection.collapsed(offset: 5),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        await tester.tap(find.byKey(const Key('table_delete_button')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('table_embed_container')), findsNothing);
+
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('table_embed_container')), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.redo_rounded));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('table_embed_container')), findsNothing);
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('table_embed_container')), findsOneWidget);
+
+        // Save via Back and verify 'fresh' is searchable in DB
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await tester.pumpAndSettle();
+        expect((await repo.searchNotes('fresh')).length, 1);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 10));
+      },
+    );
+
+    testWidgets(
+      'BUG-53 & PERF-8: in-note search finds matches before, inside two cells, and after table in order; 10x10 table mounts <= 2 QuillEditors',
+      (tester) async {
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 10));
+        });
+
+        final table = TableEmbedData.empty(rows: 10, cols: 10)
+            .updateCellText(0, 1, 'Alpha needle one')
+            .updateCellText(2, 3, 'Beta needle two');
+        final deltaJson = jsonEncode([
+          {'insert': 'Before needle\n'},
+          {'insert': {'table': table.toJsonString()}},
+          {'insert': '\nAfter needle\n'},
+        ]);
+        final now = DateTime(2026, 12, 30);
+        await repo.saveNote(
+          Note(
+            id: 'bug53-perf8-note',
+            title: 'Table Search',
+            bodyDeltaJson: deltaJson,
+            strokes: const [],
+            pageWidth: kDefaultPageWidth,
+            plainFolded: '',
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+
+        await tester.pumpWidget(buildApp());
+        await tester.pumpAndSettle();
+
+        // Repository search finds the note
+        expect((await repo.searchNotes('needle')).length, 1);
+
+        // Open note -> PERF-8: 10x10 table mounts only 1 outer QuillEditor (0 cell editors until tapped)
+        await tester.tap(find.text('Table Search'));
+        await tester.pumpAndSettle();
+        expect(find.byType(QuillEditor), findsOneWidget);
+
+        // Open in-note search and search 'needle' -> finds all 4 hits in order
+        await tester.tap(find.byKey(const Key('editor_search_button')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('editor_search_field')),
+          'needle',
+        );
+        await tester.pump(const Duration(milliseconds: 220));
+        await tester.pumpAndSettle();
+
+        expect(find.text('1/4'), findsOneWidget);
+        await tester.tap(find.byKey(const Key('editor_search_next')));
+        await tester.pumpAndSettle();
+        expect(find.text('2/4'), findsOneWidget);
+        await tester.tap(find.byKey(const Key('editor_search_next')));
+        await tester.pumpAndSettle();
+        expect(find.text('3/4'), findsOneWidget);
+        await tester.tap(find.byKey(const Key('editor_search_next')));
+        await tester.pumpAndSettle();
+        expect(find.text('4/4'), findsOneWidget);
+
+        // Search did not mutate undo stack
+        final undoBtn = tester.widget<IconButton>(
+          find.widgetWithIcon(IconButton, Icons.undo_rounded),
+        );
+        expect(undoBtn.onPressed, isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 10));
+      },
+    );
+
+    testWidgets(
+      'BUG-54, BUG-55, BUG-56 & BUG-60: copy clones attachments, lost photo does not silently enter unrelated note, empty discard prunes orphans, canonical Delta text',
+      (tester) async {
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 10));
+        });
+
+        // BUG-60: stale text vs visible Delta normalizes to visible
+        const staleCellTable =
+            '{"rows":1,"cols":1,"headingRow":false,"headingCol":false,"cells":[[{"text":"stale","delta":"[{\\"insert\\":\\"visible\\\\n\\"}]"}]]}';
+        final parsedTable = TableEmbedData.tryFromPayload(staleCellTable)!;
+        expect(parsedTable.cellAt(0, 0).effectiveText, 'visible');
+        expect(parsedTable.extractPlainText(), 'visible');
+        final now = DateTime(2026, 12, 30);
+        await repo.saveNote(
+          Note(
+            id: 'bug60-note',
+            title: 'Canonical',
+            bodyDeltaJson: jsonEncode([
+              {'insert': {'table': staleCellTable}},
+              {'insert': '\n'},
+            ]),
+            strokes: const [],
+            pageWidth: kDefaultPageWidth,
+            plainFolded: '',
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+        expect((await repo.searchNotes('visible')).length, 1);
+        expect((await repo.searchNotes('stale')).length, 0);
+
+        // BUG-54: Copy from conflicting draft clones unique image + audio + crop/width
+        final imgFile = writeTempFile('orig.png', _kSamplePngBytes);
+        final audFile = writeTempFile('orig.m4a', <int>[1, 2, 3, 4]);
+        final storedImg = (await tester.runAsync(
+          () => storage.importFile(
+            noteId: 'bug54-orig',
+            sourcePath: imgFile.path,
+            kind: AttachmentKind.image,
+          ),
+        ))!;
+        final storedAud = (await tester.runAsync(
+          () => storage.importFile(
+            noteId: 'bug54-orig',
+            sourcePath: audFile.path,
+            kind: AttachmentKind.audio,
+          ),
+        ))!;
+        final imgEmbed = ImageEmbedData(
+          path: storedImg.relativePath,
+          name: 'orig.png',
+          sizeBytes: storedImg.sizeBytes,
+          widthFraction: 0.65,
+          crop: const Rect.fromLTRB(0.1, 0.1, 0.9, 0.9),
+        );
+        final audEmbed = AudioEmbedData(
+          path: storedAud.relativePath,
+          name: 'orig.m4a',
+          sizeBytes: storedAud.sizeBytes,
+        );
+        final draftWithMedia = NoteJsonCodec.encodeDraft(
+          NoteDraft(
+            title: 'Copy With Media',
+            bodyDeltaJson: jsonEncode([
+              {'insert': {'image': imgEmbed.toJsonString()}},
+              {'insert': {'image': imgEmbed.toJsonString()}},
+              {'insert': {'audio': audEmbed.toJsonString()}},
+              {'insert': '\n'},
+            ]),
+            strokes: const [],
+            pageWidth: kDefaultPageWidth,
+            savedAt: now,
+          ),
+        );
+        await db.into(db.notes).insert(
+          NotesCompanion.insert(
+            id: 'bug54-orig',
+            title: const Value('Protected Orig'),
+            bodyDeltaJson: '[{"insert":{"future":"v99"}},{"insert":"\\n"}]',
+            plainFolded: const Value('protected orig'),
+            createdAt: now,
+            updatedAt: now,
+            draftJson: Value(draftWithMedia),
+          ),
+        );
+
+        await tester.pumpWidget(buildApp());
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Protected Orig'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('open_draft_as_copy_button')));
+        await flushFileIo(tester);
+
+        // Delete original note & its attachment directory
+        await repo.deleteNote('bug54-orig');
+        await tester.runAsync(
+          () => storage.deleteNoteAttachments('bug54-orig'),
+        );
+
+        final allNotes = await repo.getAllNotes();
+        final copied = allNotes.firstWhere((n) => n.title == 'Copy With Media');
+        final copiedPaths = Note.extractAttachmentPathsFromDeltaJson(
+          copied.bodyDeltaJson,
+        );
+        expect(copiedPaths.length, 2); // 1 deduplicated image + 1 audio
+        for (final rel in copiedPaths) {
+          expect(rel, startsWith('attachments/${copied.id}/'));
+          final resolved = storage.resolveFileSync(rel);
+          expect(resolved?.existsSync(), isTrue);
+        }
+        // Verify crop & widthFraction preserved on cloned image
+        final copiedOps = jsonDecode(copied.bodyDeltaJson) as List<dynamic>;
+        final clonedImg = ImageEmbedData.tryFromPayload(
+          (copiedOps.first as Map)['insert']['image'],
+        )!;
+        expect(clonedImg.widthFraction, closeTo(0.65, 0.001));
+        expect(clonedImg.crop, const Rect.fromLTRB(0.1, 0.1, 0.9, 0.9));
+
+        // Leave copy editor back to NoteList
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await tester.pumpAndSettle();
+
+        // BUG-55: Lost camera image belonging to 'bug60-note' does NOT silently attach to a different note
+        final lostImg = writeTempFile('lost.png', _kSamplePngBytes);
+        await fakePicker.savePendingPickerOwner('bug60-note');
+        fakePicker.lostCameraImages = <PickedMediaFile>[
+          PickedMediaFile(path: lostImg.path, name: 'lost.png'),
+        ];
+
+        // Open unrelated note 'Copy With Media' -> recovery dialog appears, discard leaves it untouched
+        await tester.tap(find.text('Copy With Media'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('lost_media_discard_button')), findsOneWidget);
+        expect(find.byKey(const Key('lost_media_original_button')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('lost_media_discard_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await tester.pumpAndSettle();
+
+        // BUG-56: New note -> insert image -> Undo -> Back (empty discard) prunes orphaned file
+        final orphanSrc = writeTempFile('orphan.png', _kSamplePngBytes);
+        fakePicker.nextImages = <PickedMediaFile>[
+          PickedMediaFile(path: orphanSrc.path, name: 'orphan.png'),
+        ];
+        final dirsBefore = Directory(p.join(tempRoot.path, 'attachments'))
+            .listSync()
+            .map((e) => e.path)
+            .toSet();
+        await tester.tap(find.byType(FloatingActionButton));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('editor_insert_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('insert_image_action')));
+        await flushFileIo(tester);
+
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await flushFileIo(tester);
+
+        final dirsAfter = Directory(p.join(tempRoot.path, 'attachments'))
+            .listSync()
+            .map((e) => e.path)
+            .toSet();
+        expect(dirsAfter, equals(dirsBefore));
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 10));
+      },
+    );
+
+    testWidgets(
+      'BUG-61, BUG-62 & BUG-63: recovering to original preserves valid draft, unreadable draft skips orphan pruning, and unreadable target cannot fail silently',
+      (tester) async {
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 10));
+        });
+
+        final now = DateTime(2026, 12, 30);
+
+        // BUG-61: Original note with valid draft (title + text + own image)
+        final draftImgSrc = writeTempFile('draft_own.png', _kSamplePngBytes);
+        final storedDraftImg = (await tester.runAsync(
+          () => storage.importFile(
+            noteId: 'bug61-orig',
+            sourcePath: draftImgSrc.path,
+            kind: AttachmentKind.image,
+          ),
+        ))!;
+        final draftImgEmbed = ImageEmbedData(
+          path: storedDraftImg.relativePath,
+          name: 'draft_own.png',
+          sizeBytes: storedDraftImg.sizeBytes,
+        );
+        final validDraft = NoteJsonCodec.encodeDraft(
+          NoteDraft(
+            title: 'New draft',
+            bodyDeltaJson: jsonEncode([
+              {'insert': 'Fresh edits\n'},
+              {'insert': {'image': draftImgEmbed.toJsonString()}},
+              {'insert': '\n'},
+            ]),
+            strokes: const [],
+            pageWidth: kDefaultPageWidth,
+            savedAt: now,
+          ),
+        );
+        await db.into(db.notes).insert(
+          NotesCompanion.insert(
+            id: 'bug61-orig',
+            title: const Value('Canonical'),
+            bodyDeltaJson: '[{"insert":"Old official\\n"}]',
+            plainFolded: const Value('new draft fresh edits'),
+            createdAt: now,
+            updatedAt: now,
+            draftJson: Value(validDraft),
+          ),
+        );
+
+        // Second note to open while lost camera image belongs to 'bug61-orig'
+        await repo.saveNote(
+          Note(
+            id: 'bug61-other',
+            title: 'Other Note',
+            bodyDeltaJson: '[{"insert":"Unrelated\\n"}]',
+            strokes: const [],
+            pageWidth: kDefaultPageWidth,
+            plainFolded: '',
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+
+        final lostCam = writeTempFile('recovered_cam.png', _kSamplePngBytes);
+        await fakePicker.savePendingPickerOwner('bug61-orig');
+        fakePicker.lostCameraImages = <PickedMediaFile>[
+          PickedMediaFile(path: lostCam.path, name: 'recovered_cam.png'),
+        ];
+
+        await tester.pumpWidget(buildApp());
+        await tester.pumpAndSettle();
+
+        // Open 'Other Note' and choose "Insert into original note"
+        await tester.tap(find.text('Other Note'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('lost_media_original_button')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('lost_media_original_button')));
+        await flushFileIo(tester);
+
+        // Verify 'bug61-orig' kept its valid draft (title, text, original image + recovered image)
+        final updatedOrig = (await repo.getNoteById('bug61-orig'))!;
+        expect(updatedOrig.draftJson, isNotNull);
+        final decodedDraft = NoteJsonCodec.tryDecodeDraft(updatedOrig.draftJson)!;
+        expect(decodedDraft.title, 'New draft');
+        expect(
+          Note.extractPlainTextFromDeltaJson(decodedDraft.bodyDeltaJson),
+          contains('Fresh edits'),
+        );
+        final draftPaths = Note.extractAttachmentPathsFromDeltaJson(
+          decodedDraft.bodyDeltaJson,
+        );
+        expect(draftPaths.length, 2);
+        expect(draftPaths.contains(storedDraftImg.relativePath), isTrue);
+        for (final rel in draftPaths) {
+          expect(storage.resolveFileSync(rel)?.existsSync(), isTrue);
+        }
+
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await tester.pumpAndSettle();
+
+        // BUG-62: Readable official note + future-version draft (v999) with image & audio
+        final futImgSrc = writeTempFile('future_draft.png', _kSamplePngBytes);
+        final futAudSrc = writeTempFile('future_draft.m4a', <int>[1, 2, 3, 4]);
+        final storedFutImg = (await tester.runAsync(
+          () => storage.importFile(
+            noteId: 'bug62-future-draft',
+            sourcePath: futImgSrc.path,
+            kind: AttachmentKind.image,
+          ),
+        ))!;
+        final storedFutAud = (await tester.runAsync(
+          () => storage.importFile(
+            noteId: 'bug62-future-draft',
+            sourcePath: futAudSrc.path,
+            kind: AttachmentKind.audio,
+          ),
+        ))!;
+        final futureDraftJson = jsonEncode({
+          'version': 999,
+          'title': 'Future Draft',
+          'bodyDelta': [
+            {
+              'insert': {
+                'image': ImageEmbedData(
+                  path: storedFutImg.relativePath,
+                  name: 'future_draft.png',
+                ).toJsonString(),
+              },
+            },
+            {
+              'insert': {
+                'audio': AudioEmbedData(
+                  path: storedFutAud.relativePath,
+                  name: 'future_draft.m4a',
+                ).toJsonString(),
+              },
+            },
+            {'insert': '\n'},
+          ],
+          'strokes': const [],
+          'pageWidth': kDefaultPageWidth,
+          'savedAt': now.toUtc().toIso8601String(),
+        });
+        await db.into(db.notes).insert(
+          NotesCompanion.insert(
+            id: 'bug62-future-draft',
+            title: const Value('Future Draft Note'),
+            bodyDeltaJson: '[{"insert":"Official body\\n"}]',
+            plainFolded: const Value('future draft note official body'),
+            createdAt: now,
+            updatedAt: now,
+            draftJson: Value(futureDraftJson),
+          ),
+        );
+
+        await tester.pumpAndSettle();
+        // Open and immediately press Back without editing
+        await tester.tap(find.text('Future Draft Note'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await flushFileIo(tester);
+
+        // Both future draft files MUST still exist on disk!
+        expect(
+          storage.resolveFileSync(storedFutImg.relativePath)?.existsSync(),
+          isTrue,
+        );
+        expect(
+          storage.resolveFileSync(storedFutAud.relativePath)?.existsSync(),
+          isTrue,
+        );
+
+        // BUG-63: Unreadable target note does NOT offer 'Insert into original'
+        await db.into(db.notes).insert(
+          NotesCompanion.insert(
+            id: 'bug63-unreadable',
+            title: const Value('Protected Target'),
+            bodyDeltaJson: '[{"insert":{"future":"v99"}},{"insert":"\\n"}]',
+            plainFolded: const Value('protected target'),
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+        await fakePicker.savePendingPickerOwner('bug63-unreadable');
+        fakePicker.lostCameraImages = <PickedMediaFile>[
+          PickedMediaFile(path: lostCam.path, name: 'recovered_cam.png'),
+        ];
+        await tester.tap(find.text('Other Note'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('lost_media_original_button')), findsNothing);
+        expect(find.byKey(const Key('lost_media_here_button')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('lost_media_discard_button')));
+        await tester.pumpAndSettle();
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 10));
+      },
+    );
+
+    testWidgets(
+      'BUG-53 (cross-cell boundary) & BUG-64 (per-paragraph alignment/list/indent in static cell)',
+      (tester) async {
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 10));
+        });
+
+        final multiParaDelta = jsonEncode([
+          {'insert': 'Left line\nRight line'},
+          {
+            'insert': '\n',
+            'attributes': {'align': 'right'},
+          },
+          {'insert': 'Bullet item'},
+          {
+            'insert': '\n',
+            'attributes': {'list': 'bullet', 'indent': 1},
+          },
+        ]);
+        final table = TableEmbedData.empty(rows: 2, cols: 3)
+            .updateCellContent(
+              0,
+              0,
+              text: 'Left line\nRight line\nBullet item',
+              deltaJson: multiParaDelta,
+            )
+            .updateCellText(0, 1, 'Alpha needle one')
+            .updateCellText(0, 2, 'Adjacent');
+
+        final now = DateTime(2026, 12, 30);
+        await repo.saveNote(
+          Note(
+            id: 'bug53-64-note',
+            title: 'Multi Para Table',
+            bodyDeltaJson: jsonEncode([
+              {'insert': {'table': table.toJsonString()}},
+              {'insert': '\n'},
+            ]),
+            strokes: const [],
+            pageWidth: kDefaultPageWidth,
+            plainFolded: '',
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+
+        // BUG-53: Phrase crossing two separate cells matches neither repo nor editor
+        expect((await repo.searchNotes('one Adjacent')), isEmpty);
+        expect((await repo.searchNotes('Alpha needle one')).length, 1);
+        expect((await repo.searchNotes('Adjacent')).length, 1);
+
+        await tester.pumpWidget(buildApp());
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Multi Para Table'));
+        await tester.pumpAndSettle();
+
+        // BUG-64: Cell (0, 0) is rendered statically with per-paragraph alignment & bullet
+        final cell00 = find.byKey(const Key('table_cell_0_0'));
+        final richTexts = tester
+            .widgetList<RichText>(
+              find.descendant(of: cell00, matching: find.byType(RichText)),
+            )
+            .toList();
+        expect(richTexts.length, 3);
+        expect(richTexts[0].textAlign, TextAlign.left);
+        expect(richTexts[1].textAlign, TextAlign.right);
+        expect(richTexts[2].text.toPlainText(), startsWith('• Bullet item'));
+        expect(
+          find.descendant(of: cell00, matching: find.byType(Padding)),
+          findsOneWidget,
+        );
+
+        // Verify in-note search agrees with repo on cross-cell phrase ('0/0')
+        await tester.tap(find.byKey(const Key('editor_search_button')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('editor_search_field')),
+          'one Adjacent',
+        );
+        await tester.pump(const Duration(milliseconds: 220));
+        await tester.pumpAndSettle();
+        expect(find.text('0/0'), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 10));
+      },
+    );
+
+    testWidgets(
+      'BUG-65, BUG-63 & BUG-66: unreadable draft blocks auto-insert & preserves JSON/files, failed/partial/Back recovery keeps pending state, static cells honor textScaler 2.0x/2.5x',
+      (tester) async {
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 10));
+        });
+
+        final now = DateTime(2026, 12, 30, 10, 0);
+
+        // BUG-65: Readable official note + future v999 draft with its own image
+        final draftImgSrc = writeTempFile('v999_draft.png', _kSamplePngBytes);
+        final storedDraftImg = (await tester.runAsync(
+          () => storage.importFile(
+            noteId: 'bug65-note',
+            sourcePath: draftImgSrc.path,
+            kind: AttachmentKind.image,
+          ),
+        ))!;
+        const origBody = '[{"insert":"Official text\\n"}]';
+        final futureDraftJson = jsonEncode({
+          'version': 999,
+          'title': 'Future',
+          'bodyDelta': [
+            {
+              'insert': {
+                'image': ImageEmbedData(
+                  path: storedDraftImg.relativePath,
+                  name: 'v999_draft.png',
+                ).toJsonString(),
+              },
+            },
+            {'insert': '\n'},
+          ],
+          'strokes': const [],
+          'pageWidth': kDefaultPageWidth,
+          'savedAt': now.toUtc().toIso8601String(),
+        });
+        await db.into(db.notes).insert(
+          NotesCompanion.insert(
+            id: 'bug65-note',
+            title: const Value('Protected Draft'),
+            bodyDeltaJson: origBody,
+            plainFolded: const Value('protected draft official text'),
+            createdAt: now,
+            updatedAt: now,
+            draftJson: Value(futureDraftJson),
+          ),
+        );
+
+        final lostCam = writeTempFile('pending_cam.png', _kSamplePngBytes);
+        await fakePicker.savePendingPickerOwner('bug65-note');
+        fakePicker.lostCameraImages = <PickedMediaFile>[
+          PickedMediaFile(path: lostCam.path, name: 'pending_cam.png'),
+        ];
+
+        await tester.pumpWidget(buildApp());
+        await tester.pumpAndSettle();
+
+        // Open matching note 'bug65-note' -> MUST NOT auto-insert; offers New Note / Later / Discard
+        await tester.tap(find.text('Protected Draft'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('lost_media_here_button')), findsNothing);
+        expect(
+          find.byKey(const Key('lost_media_new_note_button')),
+          findsOneWidget,
+        );
+
+        // Choose "Later" -> keeps pending media persisted and leaves bug65-note untouched
+        await tester.tap(find.byKey(const Key('lost_media_later_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await flushFileIo(tester);
+
+        final afterProtected = (await repo.getNoteById('bug65-note'))!;
+        expect(afterProtected.bodyDeltaJson, origBody);
+        expect(afterProtected.draftJson, futureDraftJson);
+        expect(afterProtected.updatedAt, now);
+        expect(
+          storage.resolveFileSync(storedDraftImg.relativePath)?.existsSync(),
+          isTrue,
+        );
+        expect((await fakePicker.readPendingLostMedia())?.files.length, 1);
+
+        // Re-open -> persisted pending media still available; create new note cleanly
+        await tester.tap(find.text('Protected Draft'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('lost_media_new_note_button')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const Key('lost_media_new_note_button')));
+        await flushFileIo(tester);
+        expect(await fakePicker.readPendingLostMedia(), isNull);
+        expect((await repo.getAllNotes()).length, 2);
+
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await tester.pumpAndSettle();
+
+        // BUG-63: Partial failure (1 valid + 1 missing) keeps ONLY missing file for retry,
+        // and system Back while dialog is open does NOT discard pending files!
+        await repo.saveNote(
+          Note(
+            id: 'bug63-target',
+            title: 'Clean Target',
+            bodyDeltaJson: '[{"insert":"Hello\\n"}]',
+            strokes: const [],
+            pageWidth: kDefaultPageWidth,
+            plainFolded: '',
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+        final missingPath = p.join(sourceDir.path, 'does_not_exist.png');
+        await fakePicker.savePendingPickerOwner('bug63-target');
+        fakePicker.lostCameraImages = <PickedMediaFile>[
+          PickedMediaFile(path: lostCam.path, name: 'pending_cam.png'),
+          PickedMediaFile(path: missingPath, name: 'does_not_exist.png'),
+        ];
+
+        // Open new blank note -> choose "Insert into original note"
+        await tester.tap(find.byType(FloatingActionButton));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('lost_media_original_button')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const Key('lost_media_original_button')));
+        await flushFileIo(tester);
+
+        // Valid image saved to bug63-target, dialog re-opens for ONLY the 1 failed file
+        final savedTarget = (await repo.getNoteById('bug63-target'))!;
+        expect(
+          Note.extractAttachmentPathsFromDeltaJson(savedTarget.bodyDeltaJson)
+              .length,
+          1,
+        );
+        final remainingAfterPartial = await fakePicker.readPendingLostMedia();
+        expect(remainingAfterPartial?.files.length, 1);
+        expect(remainingAfterPartial?.files.single.path, missingPath);
+        expect(find.byKey(const Key('lost_media_discard_button')), findsOneWidget);
+
+        // System Back while dialog is open preserves pending owner & remaining file
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        final preservedAfterBack = await fakePicker.readPendingLostMedia();
+        expect(preservedAfterBack?.files.length, 1);
+        expect(preservedAfterBack?.ownerNoteId, 'bug63-target');
+
+        // Clean up pending state for BUG-66 check
+        await fakePicker.clearPendingLostMedia();
+        await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+        await tester.pumpAndSettle();
+
+        // BUG-66: Static table cell RichText honors MediaQuery.textScaler at 2.0x and 2.5x
+        final table = TableEmbedData.empty(rows: 1, cols: 2)
+            .updateCellText(0, 0, 'Scaled Cell');
+        await repo.saveNote(
+          Note(
+            id: 'bug66-scale',
+            title: 'Scale Table',
+            bodyDeltaJson: jsonEncode([
+              {'insert': {'table': table.toJsonString()}},
+              {'insert': '\n'},
+            ]),
+            strokes: const [],
+            pageWidth: kDefaultPageWidth,
+            plainFolded: '',
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+
+        for (final factor in <double>[2.0, 2.5]) {
+          await tester.pumpWidget(
+            MediaQuery(
+              data: MediaQueryData(
+                size: const Size(400, 800),
+                textScaler: TextScaler.linear(factor),
+              ),
+              child: buildApp(),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Scale Table'));
+          await tester.pumpAndSettle();
+
+          final rich = tester.widget<RichText>(
+            find.byKey(const Key('table_cell_0_0')),
+          );
+          expect(rich.textScaler.scale(14.0), closeTo(14.0 * factor, 0.01));
+          expect(tester.takeException(), isNull);
+        }
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 10));

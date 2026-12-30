@@ -6,11 +6,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../../app/l10n.dart';
 import '../../data/attachment_storage.dart';
 import '../../data/note_json_codec.dart';
+import '../../data/note_repository.dart';
 import '../../data/providers.dart';
 import '../../domain/embeds.dart';
 import '../../domain/note.dart';
@@ -25,6 +27,7 @@ import 'history/unified_history.dart';
 import 'media/audio_player_adapter.dart';
 import 'media/media_clipboard.dart';
 import 'media/media_picker_service.dart';
+import 'media/system_clipboard_service.dart';
 import 'search/editor_search_bar.dart';
 import 'search/note_search_controller.dart';
 import 'search/search_highlight_layer.dart';
@@ -118,6 +121,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   bool _isHydrating = false;
   bool _recoveredDraft = false;
   bool _hasUnreadableOfficialBody = false;
+  bool _hasUnreadableDraft = false;
   bool _hasExtractablePlainText = false;
   String? _originalRawBodyDeltaJson;
   NoteDraft? _conflictingDraft;
@@ -125,9 +129,14 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   bool _isCreatingCopy = false;
   bool _isDeleting = false;
   bool _deletedSuccessfully = false;
+  bool _isPastingClipboardImage = false;
+  int _bodyMutationEpoch = 0;
+  final Set<String> _confirmedRecoveryTokens = <String>{};
+  Future<void>? _activeRecoveryCommit;
   double _lastKeyboardInset = 0;
   bool _pendingScrollToCaret = false;
   bool _cellFocused = false;
+  bool _hasPendingTableEdits = false;
   int? _pendingFocusTableOffset;
 
   void _trackCellFocus() {
@@ -138,6 +147,80 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     if (mounted && active != _cellFocused) {
       setState(() => _cellFocused = active);
     }
+  }
+
+  void _onPendingTableEditsChanged(bool pending) {
+    if (mounted && pending != _hasPendingTableEdits) {
+      setState(() => _hasPendingTableEdits = pending);
+    }
+  }
+
+  void _performUndo() {
+    if (_isDeleting || _hasUnreadableOfficialBody) return;
+    _flushPendingTableEdits();
+    _history?.undo();
+  }
+
+  void _performRedo() {
+    if (_isDeleting || _hasUnreadableOfficialBody) return;
+    _flushPendingTableEdits();
+    _history?.redo();
+  }
+
+  List<TableSearchSource> _readTableSearchSources() {
+    final ops = _quillController.document.toDelta().toJson();
+    final sources = <TableSearchSource>[];
+    var offset = 0;
+    for (final op in ops) {
+      final ins = op['insert'];
+      if (ins is String) {
+        offset += ins.length;
+      } else if (ins is Map) {
+        final rawTable = ins[NoteEmbedTypes.table];
+        if (rawTable != null) {
+          final table = TableEmbedData.tryFromPayload(rawTable);
+          if (table != null) {
+            sources.add(TableSearchSource(embedOffset: offset, table: table));
+          }
+        }
+        offset += 1;
+      }
+    }
+    return sources;
+  }
+
+  Map<(int, int), List<TableCellHighlight>> _tableSearchHighlightsFor(
+    int embedOffset,
+  ) {
+    if (!_searchController.isOpen || !_searchController.hasHits) {
+      return const <(int, int), List<TableCellHighlight>>{};
+    }
+    final map = <(int, int), List<TableCellHighlight>>{};
+    final hits = _searchController.hits;
+    final activeIdx = _searchController.currentIndex;
+    for (var i = 0; i < hits.length; i++) {
+      final h = hits[i];
+      if (!h.isTableCell || h.tableEmbedOffset != embedOffset) continue;
+      final key = (h.tableRow!, h.tableCol!);
+      map.putIfAbsent(key, () => <TableCellHighlight>[]).add(
+        TableCellHighlight(
+          start: h.cellRange!.start,
+          end: h.cellRange!.end,
+          isActive: i == activeIdx,
+        ),
+      );
+    }
+    return map;
+  }
+
+  (int, int)? _activeSearchCellFor(int embedOffset) {
+    final active = _searchController.activeHit;
+    if (active == null ||
+        !active.isTableCell ||
+        active.tableEmbedOffset != embedOffset) {
+      return null;
+    }
+    return (active.tableRow!, active.tableCol!);
   }
 
   final Set<VoidCallback> _tableFlushCallbacks = <VoidCallback>{};
@@ -151,11 +234,28 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _searchController = NoteSearchController(
       readSnapshot: () =>
           (_titleController.text, _quillController.document.toPlainText()),
+      readTables: _readTableSearchSources,
     );
     _searchController.addListener(_onSearchStateChanged);
     _searchFocusNode.addListener(_onSearchFocusChanged);
     _pageScrollController.addListener(_onPageScrolled);
     _loadInitialNote();
+  }
+
+  QuillController _createEditableQuillController(Document document) {
+    return QuillController(
+      document: document,
+      selection: const TextSelection.collapsed(offset: 0),
+      config: QuillControllerConfig(
+        // ignore: experimental_member_use
+        clipboardConfig: QuillClipboardConfig(
+          // ignore: experimental_member_use
+          enableExternalRichPaste: false,
+          // ignore: experimental_member_use
+          onClipboardPaste: _handleSystemClipboardPaste,
+        ),
+      ),
+    );
   }
 
   Future<void> _loadInitialNote() async {
@@ -218,6 +318,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           );
         } else if (draft != null && draftDoc != null) {
           _hasUnreadableOfficialBody = false;
+          _hasUnreadableDraft = false;
           _hasExtractablePlainText = false;
           _originalRawBodyDeltaJson = null;
           _conflictingDraft = null;
@@ -225,38 +326,38 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           _titleController.text = draft.title;
           _strokes = draft.strokes;
           _pageWidth = draft.pageWidth;
-          _quillController = QuillController(
-            document: draftDoc,
-            selection: const TextSelection.collapsed(offset: 0),
-          );
+          _confirmedRecoveryTokens
+            ..clear()
+            ..addAll(draft.confirmedRecoveryTokens);
+          _quillController = _createEditableQuillController(draftDoc);
         } else {
           // BUG-37: Malformed or schema-invalid draft_json must fall back to
           // the official note without marking _recoveredDraft, so Back/paused
           // will never overwrite the official note with blank defaults.
-          if (existing.draftJson != null) {
+          final hasUnreadableDraft = existing.draftJson != null;
+          if (hasUnreadableDraft) {
             unawaited(repo.repairCorruptedDraftIndex(existing.id));
           }
           _hasUnreadableOfficialBody = false;
+          _hasUnreadableDraft = hasUnreadableDraft;
           _hasExtractablePlainText = false;
           _originalRawBodyDeltaJson = null;
           _conflictingDraft = null;
           _titleController.text = existing.title;
           _strokes = existing.strokes;
-          _quillController = QuillController(
-            document: parsedOfficial,
-            selection: const TextSelection.collapsed(offset: 0),
-          );
+          _quillController = _createEditableQuillController(parsedOfficial);
         }
       } else {
         _noteId = widget.noteId ?? const Uuid().v4();
         _createdAt = now;
         _hasUnreadableOfficialBody = false;
+        _hasUnreadableDraft = false;
         _hasExtractablePlainText = false;
         _originalRawBodyDeltaJson = null;
         _conflictingDraft = null;
         _titleController.text = '';
         _strokes = const <Stroke>[];
-        _quillController = QuillController.basic();
+        _quillController = _createEditableQuillController(Document());
       }
       _lastTitleValue = _titleController.value;
     } finally {
@@ -278,6 +379,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       repository: repo,
       isNewNote: existing == null,
       buildSnapshot: _buildNoteSnapshot,
+      readConfirmedRecoveryTokens: () =>
+          Set<String>.unmodifiable(_confirmedRecoveryTokens),
       onStatusChanged: (status) {
         if (mounted) {
           setState(() => _saveStatus = status);
@@ -333,24 +436,43 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   /// Media occupies one inline character. Only a table needs a separate line.
   /// Returns the document offset of the first inserted embed, or `null`.
-  int? _insertEmbeds(List<BlockEmbed> embeds) {
+  int? _insertEmbeds(
+    List<BlockEmbed> embeds, {
+    bool replaceSelection = false,
+    TextSelection? targetSelection,
+    bool allowWhilePopping = false,
+  }) {
     final history = _history;
     if (embeds.isEmpty ||
         history == null ||
         _hasUnreadableOfficialBody ||
         _isDeleting ||
-        _isPopping) {
+        (_isPopping && !allowWhilePopping)) {
       return null;
     }
     _flushPendingTableEdits();
     int? firstEmbedOffset;
+    history.breakTextMerge();
     history.runTextGroup(() {
       final doc = _quillController.document;
       final last = math.max(0, doc.length - 1);
-      final selection = _quillController.selection;
+      final selection = targetSelection ?? _quillController.selection;
       var offset = selection.isValid
-          ? selection.extentOffset.clamp(0, last)
+          ? (replaceSelection ? selection.start : selection.extentOffset)
+                .clamp(0, last)
           : last;
+      if (replaceSelection && selection.isValid && !selection.isCollapsed) {
+        final end = selection.end.clamp(offset, last);
+        final replaceLen = end - offset;
+        if (replaceLen > 0) {
+          _replaceEmbed(
+            offset,
+            replaceLen,
+            '',
+            TextSelection.collapsed(offset: offset),
+          );
+        }
+      }
       void insert(Object value) {
         _replaceEmbed(
           offset,
@@ -374,11 +496,203 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     return firstEmbedOffset;
   }
 
-  Future<void> _importAndInsertImages(List<PickedMediaFile> picked) async {
-    if (picked.isEmpty || !mounted || _hasUnreadableOfficialBody) return;
+  void _showClipboardError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// Checks whether the editor state captured before an async clipboard or IME
+  /// paste is still valid and unchanged (BUG-70).
+  bool _isPasteSnapshotStillValid({
+    required String targetNoteId,
+    required int targetDocEpoch,
+    required TextSelection targetSelection,
+  }) {
+    if (!mounted ||
+        _isDeleting ||
+        _isPopping ||
+        _hasUnreadableOfficialBody ||
+        _cellFocused) {
+      return false;
+    }
+    if (_noteId != targetNoteId ||
+        _bodyMutationEpoch != targetDocEpoch ||
+        _quillController.selection != targetSelection) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<bool> _handleSystemClipboardPaste() async {
+    if (_isLoading ||
+        _isDeleting ||
+        _isPopping ||
+        _hasUnreadableOfficialBody ||
+        _cellFocused) {
+      return false;
+    }
+    if (_isPastingClipboardImage) return true;
+    // BUG-70: Capture note ID, document epoch, and selection BEFORE the first
+    // await so user edits/selection changes/table focus switches during a slow
+    // clipboard read can never be overwritten.
+    final targetNoteId = _noteId;
+    final targetDocEpoch = _bodyMutationEpoch;
+    final targetSelection = _quillController.selection;
+
+    _isPastingClipboardImage = true;
+    try {
+      final clipboard = ref.read(systemClipboardServiceProvider);
+      final result = await clipboard.readClipboardImage();
+      if (!mounted || _isDeleting || _isPopping) return true;
+
+      switch (result.status) {
+        case SystemClipboardImageStatus.none:
+          if (!_isPasteSnapshotStillValid(
+            targetNoteId: targetNoteId,
+            targetDocEpoch: targetDocEpoch,
+            targetSelection: targetSelection,
+          )) {
+            return true;
+          }
+          return false;
+        case SystemClipboardImageStatus.tooLarge:
+          _showClipboardError(AppStrings.of(context).attachmentTooLarge);
+          return true;
+        case SystemClipboardImageStatus.unsupported:
+          _showClipboardError(AppStrings.of(context).attachmentUnsupported);
+          return true;
+        case SystemClipboardImageStatus.readFailed:
+          _showClipboardError(AppStrings.of(context).attachmentImportFailed);
+          return true;
+        case SystemClipboardImageStatus.image:
+          if (!_isPasteSnapshotStillValid(
+            targetNoteId: targetNoteId,
+            targetDocEpoch: targetDocEpoch,
+            targetSelection: targetSelection,
+          )) {
+            return true;
+          }
+          await _importAndInsertClipboardImageBytes(
+            result.bytes!,
+            targetNoteId: targetNoteId,
+            targetDocEpoch: targetDocEpoch,
+            targetSelection: targetSelection,
+            fileName: result.fileName,
+            mimeType: result.mimeType,
+          );
+          return true;
+      }
+    } finally {
+      _isPastingClipboardImage = false;
+    }
+  }
+
+  Future<void> _handleKeyboardInsertedContent(
+    KeyboardInsertedContent content,
+  ) async {
+    if (_isLoading ||
+        _isDeleting ||
+        _isPopping ||
+        _hasUnreadableOfficialBody ||
+        _cellFocused ||
+        _isPastingClipboardImage) {
+      return;
+    }
+    if (!content.hasData || content.data == null || content.data!.isEmpty) {
+      if (mounted) {
+        _showClipboardError(AppStrings.of(context).attachmentImportFailed);
+      }
+      return;
+    }
+    // BUG-70: Capture snapshot before awaiting image decode/write.
+    final targetNoteId = _noteId;
+    final targetDocEpoch = _bodyMutationEpoch;
+    final targetSelection = _quillController.selection;
+
+    _isPastingClipboardImage = true;
+    try {
+      final uriName = content.uri.isNotEmpty ? p.basename(content.uri) : null;
+      await _importAndInsertClipboardImageBytes(
+        content.data!,
+        targetNoteId: targetNoteId,
+        targetDocEpoch: targetDocEpoch,
+        targetSelection: targetSelection,
+        fileName: uriName,
+        mimeType: content.mimeType,
+      );
+    } finally {
+      _isPastingClipboardImage = false;
+    }
+  }
+
+  Future<void> _importAndInsertClipboardImageBytes(
+    Uint8List bytes, {
+    required String targetNoteId,
+    required int targetDocEpoch,
+    required TextSelection targetSelection,
+    String? fileName,
+    String? mimeType,
+  }) async {
+    final storage = ref.read(attachmentStorageProvider);
+    try {
+      final stored = await storage.importBytes(
+        noteId: targetNoteId,
+        bytes: bytes,
+        kind: AttachmentKind.image,
+        originalFileName: fileName,
+        mimeType: mimeType,
+      );
+      if (!_isPasteSnapshotStillValid(
+        targetNoteId: targetNoteId,
+        targetDocEpoch: targetDocEpoch,
+        targetSelection: targetSelection,
+      )) {
+        try {
+          await storage.deleteFile(stored.relativePath);
+        } catch (_) {}
+        return;
+      }
+      _insertEmbeds(
+        <BlockEmbed>[
+          ImageEmbedData(
+            path: stored.relativePath,
+            name: stored.fileName,
+            sizeBytes: stored.sizeBytes,
+          ).toBlockEmbed(),
+        ],
+        replaceSelection: true,
+        targetSelection: targetSelection,
+      );
+    } on AttachmentValidationException catch (e) {
+      if (!mounted) return;
+      final strings = AppStrings.of(context);
+      final msg = switch (e.code) {
+        AttachmentErrorCode.unsupportedFormat => strings.attachmentUnsupported,
+        AttachmentErrorCode.fileTooLarge => strings.attachmentTooLarge,
+        _ => strings.attachmentImportFailed,
+      };
+      _showClipboardError(msg);
+    } catch (_) {
+      if (!mounted) return;
+      _showClipboardError(AppStrings.of(context).attachmentImportFailed);
+    }
+  }
+
+  /// Imports [picked] into the currently open note and inserts them as a
+  /// single undoable batch. Returns the list of files that failed to import
+  /// (empty when all succeeded) so recovery flows can retry only failed files
+  /// without duplicating already-inserted images (BUG-63).
+  Future<List<PickedMediaFile>> _importAndInsertImages(
+    List<PickedMediaFile> picked,
+  ) async {
+    if (picked.isEmpty || !mounted || _hasUnreadableOfficialBody) {
+      return picked;
+    }
     final storage = ref.read(attachmentStorageProvider);
     final embeds = <BlockEmbed>[];
-    var failedCount = 0;
+    final failedFiles = <PickedMediaFile>[];
     AttachmentErrorCode? lastErrorCode;
 
     for (final file in picked) {
@@ -397,23 +711,26 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           ).toBlockEmbed(),
         );
       } on AttachmentValidationException catch (e) {
-        failedCount++;
+        failedFiles.add(file);
         lastErrorCode = e.code;
       } catch (_) {
-        failedCount++;
+        failedFiles.add(file);
       }
     }
 
-    if (!mounted) return;
+    if (!mounted) return failedFiles;
     if (embeds.isNotEmpty) {
       _insertEmbeds(embeds);
     }
 
-    if (failedCount > 0) {
+    if (failedFiles.isNotEmpty) {
       final strings = AppStrings.of(context);
       final String message;
       if (embeds.isNotEmpty) {
-        message = strings.attachmentPartialFailed(embeds.length, failedCount);
+        message = strings.attachmentPartialFailed(
+          embeds.length,
+          failedFiles.length,
+        );
       } else if (lastErrorCode == AttachmentErrorCode.unsupportedFormat) {
         message = strings.attachmentUnsupported;
       } else if (lastErrorCode == AttachmentErrorCode.fileTooLarge) {
@@ -425,6 +742,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         ..hideCurrentSnackBar()
         ..showSnackBar(SnackBar(content: Text(message)));
     }
+    return failedFiles;
   }
 
   Future<void> _copyMedia(int offset, BlockEmbed embed, bool cut) async {
@@ -546,8 +864,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   Future<void> _handleInsertImages() async {
     if (_isLoading || _isDeleting || _hasUnreadableOfficialBody) return;
     FocusManager.instance.primaryFocus?.unfocus();
+    final picker = ref.read(mediaPickerServiceProvider);
+    String? requestId;
     try {
-      final picker = ref.read(mediaPickerServiceProvider);
+      requestId = await picker.savePendingPickerOwner(_noteId);
       final picked = await picker.pickMultipleImages();
       await _importAndInsertImages(picked);
     } catch (_) {
@@ -556,14 +876,20 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(SnackBar(content: Text(strings.attachmentImportFailed)));
+    } finally {
+      if (requestId != null) {
+        await picker.clearPendingPickerOwner(expectedRequestId: requestId);
+      }
     }
   }
 
   Future<void> _handleCaptureCamera() async {
     if (_isLoading || _isDeleting || _hasUnreadableOfficialBody) return;
     FocusManager.instance.primaryFocus?.unfocus();
+    final picker = ref.read(mediaPickerServiceProvider);
+    String? requestId;
     try {
-      final picker = ref.read(mediaPickerServiceProvider);
+      requestId = await picker.savePendingPickerOwner(_noteId);
       final picked = await picker.captureCameraImage();
       if (picked != null) {
         await _importAndInsertImages(<PickedMediaFile>[picked]);
@@ -574,15 +900,692 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(SnackBar(content: Text(strings.attachmentImportFailed)));
+    } finally {
+      if (requestId != null) {
+        await picker.clearPendingPickerOwner(expectedRequestId: requestId);
+      }
     }
   }
 
+  bool get _canInsertLostMediaIntoCurrentNote =>
+      !_hasUnreadableOfficialBody && !_hasUnreadableDraft;
+
+  bool _isExistingNoteSafeForLostMedia(Note? note) {
+    if (note == null) return false;
+    if (NoteJsonCodec.tryParseDeltaJson(note.bodyDeltaJson) == null) {
+      return false;
+    }
+    if (note.draftJson != null &&
+        NoteJsonCodec.tryDecodeDraft(note.draftJson) == null) {
+      return false;
+    }
+    return true;
+  }
+
+  static String _recoveryToken(String batchId, PickedMediaFile file) =>
+      '$batchId::${file.path}';
+
+  /// Runs a recovery commit block while registering [_activeRecoveryCommit] so
+  /// [_handleBackNavigation] waits for the SQLite + editor + queue commit to
+  /// finish cleanly before saving the official note and popping (BUG-72).
+  Future<T> _runRecoveryCommit<T>(Future<T> Function() action) async {
+    final completer = Completer<void>();
+    _activeRecoveryCommit = completer.future;
+    try {
+      return await action();
+    } finally {
+      completer.complete();
+      if (_activeRecoveryCommit == completer.future) {
+        _activeRecoveryCommit = null;
+      }
+    }
+  }
+
+  /// Persists recovered [files] into SQLite draft BEFORE committing them into
+  /// the live editor (BUG-67, BUG-71, BUG-72, BUG-73).
+  ///
+  /// - Skips any file whose `(batchId, file)` token is already in
+  ///   [_confirmedRecoveryTokens] (persisted atomically with `draft_json`) so a
+  ///   crash between SQLite write and SharedPreferences cleanup never duplicates
+  ///   an image (BUG-73).
+  /// - If `saveDraft` fails (returns `false` or throws), deletes newly copied
+  ///   files and leaves the live editor, Undo/Redo stack, and dirty state
+  ///   completely untouched (BUG-71).
+  Future<List<PickedMediaFile>> _insertAndPersistRecoveredImagesInCurrentNote({
+    required String batchId,
+    required List<PickedMediaFile> files,
+  }) async {
+    final autoSaver = _autoSaver;
+    if (files.isEmpty ||
+        !mounted ||
+        !_canInsertLostMediaIntoCurrentNote ||
+        _isDeleting ||
+        _isPopping ||
+        autoSaver == null) {
+      return files;
+    }
+
+    // BUG-73: Filter out files already persisted in SQLite for this exact
+    // recovery batch (via either draft tokens or recovery_receipts).
+    final repo = ref.read(noteRepositoryProvider);
+    final batchTokens = files.map((f) => _recoveryToken(batchId, f)).toSet();
+    final dbConfirmed = await repo.getConfirmedRecoveryTokens(batchTokens);
+    if (!mounted) return files;
+    _confirmedRecoveryTokens.addAll(dbConfirmed);
+    final unconfirmedFiles = <PickedMediaFile>[];
+    for (final file in files) {
+      if (!_confirmedRecoveryTokens.contains(_recoveryToken(batchId, file))) {
+        unconfirmedFiles.add(file);
+      }
+    }
+    if (unconfirmedFiles.isEmpty) {
+      return const <PickedMediaFile>[];
+    }
+
+    final storage = ref.read(attachmentStorageProvider);
+    final newlyImported = <({PickedMediaFile file, StoredAttachment stored})>[];
+    final failedImports = <PickedMediaFile>[];
+    AttachmentErrorCode? lastErrorCode;
+
+    for (final file in unconfirmedFiles) {
+      try {
+        final stored = await storage.importFile(
+          noteId: _noteId,
+          sourcePath: file.path,
+          kind: AttachmentKind.image,
+          originalFileName: file.name,
+        );
+        newlyImported.add((file: file, stored: stored));
+      } on AttachmentValidationException catch (e) {
+        failedImports.add(file);
+        lastErrorCode = e.code;
+      } catch (_) {
+        failedImports.add(file);
+      }
+    }
+
+    if (!mounted) {
+      for (final item in newlyImported) {
+        try {
+          await storage.deleteFile(item.stored.relativePath);
+        } catch (_) {}
+      }
+      return unconfirmedFiles;
+    }
+
+    if (newlyImported.isEmpty) {
+      if (failedImports.isNotEmpty) {
+        final strings = AppStrings.of(context);
+        final msg = switch (lastErrorCode) {
+          AttachmentErrorCode.unsupportedFormat => strings.attachmentUnsupported,
+          AttachmentErrorCode.fileTooLarge => strings.attachmentTooLarge,
+          _ => strings.attachmentImportFailed,
+        };
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(msg)));
+      }
+      return failedImports;
+    }
+
+    final embeds = newlyImported
+        .map(
+          (item) => ImageEmbedData(
+            path: item.stored.relativePath,
+            name: item.stored.fileName,
+            sizeBytes: item.stored.sizeBytes,
+          ).toBlockEmbed(),
+        )
+        .toList();
+    final newlyConfirmedTokens = newlyImported
+        .map((item) => _recoveryToken(batchId, item.file))
+        .toSet();
+    final candidateConfirmedTokens = <String>{
+      ..._confirmedRecoveryTokens,
+      ...newlyConfirmedTokens,
+    };
+
+    // Build candidate draft snapshot purely in memory without touching
+    // _quillController or UnifiedHistory yet (BUG-71).
+    _flushPendingTableEdits();
+    final epochBeforeSave = _bodyMutationEpoch;
+    final candidateDoc = Document.fromDelta(_quillController.document.toDelta());
+    final last = math.max(0, candidateDoc.length - 1);
+    final selection = _quillController.selection;
+    var insertOffset = selection.isValid
+        ? selection.extentOffset.clamp(0, last)
+        : last;
+    for (final embed in embeds) {
+      candidateDoc.insert(insertOffset, embed);
+      insertOffset++;
+    }
+    final now = DateTime.now();
+    final candidateDeltaJson = jsonEncode(candidateDoc.toDelta().toJson());
+    final candidateSnapshot = Note(
+      id: _noteId,
+      title: _titleController.text,
+      bodyDeltaJson: candidateDeltaJson,
+      strokes: _strokes,
+      pageWidth: _pageWidth,
+      plainFolded: NoteJsonCodec.foldPlainText(
+        _titleController.text,
+        Note.extractSearchTextFromDeltaJson(candidateDeltaJson),
+      ),
+      createdAt: _createdAt,
+      updatedAt: now,
+    );
+
+    final persisted = await autoSaver.flushDraftSnapshotNow(
+      candidateSnapshot,
+      confirmedRecoveryTokens: candidateConfirmedTokens,
+    );
+    if (!mounted) {
+      if (!persisted) {
+        for (final item in newlyImported) {
+          try {
+            await storage.deleteFile(item.stored.relativePath);
+          } catch (_) {}
+        }
+      }
+      return unconfirmedFiles;
+    }
+
+    if (!persisted) {
+      // Clean up unconfirmed copies on disk; live editor was never modified!
+      for (final item in newlyImported) {
+        try {
+          await storage.deleteFile(item.stored.relativePath);
+        } catch (_) {}
+      }
+      if (!mounted) return unconfirmedFiles;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text(AppStrings.of(context).saveFailed)),
+        );
+      return unconfirmedFiles;
+    }
+
+    // Draft is confirmed in SQLite: record tokens and commit embeds into live
+    // editor even if _isPopping became true during the await so official save
+    // on Back includes the recovered images (BUG-72).
+    _confirmedRecoveryTokens.addAll(newlyConfirmedTokens);
+    final editedConcurrently = _bodyMutationEpoch != epochBeforeSave;
+    final insertedOffset = _insertEmbeds(embeds, allowWhilePopping: true);
+    if (insertedOffset == null) {
+      return failedImports;
+    }
+    if (editedConcurrently && !_isPopping) {
+      // Concurrent edit happened during save; keep draft in sync immediately.
+      unawaited(autoSaver.flushDraftNow());
+    }
+
+    if (failedImports.isNotEmpty && !_isPopping) {
+      final strings = AppStrings.of(context);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              strings.attachmentPartialFailed(
+                newlyImported.length,
+                failedImports.length,
+              ),
+            ),
+          ),
+        );
+    }
+
+    return failedImports;
+  }
+
+  bool get _canPresentRecoveryDialog =>
+      mounted &&
+      !_isPopping &&
+      !_isDeleting &&
+      (ModalRoute.of(context)?.isCurrent ?? false);
+
   Future<void> _recoverLostCameraData() async {
-    if (!mounted || _hasUnreadableOfficialBody) return;
+    if (!mounted || _hasUnreadableOfficialBody || _isPopping || _isDeleting) {
+      return;
+    }
     final picker = ref.read(mediaPickerServiceProvider);
-    final lost = await picker.retrieveLostCameraImages();
-    if (!mounted || lost.isEmpty) return;
-    await _importAndInsertImages(lost);
+    final storage = ref.read(attachmentStorageProvider);
+
+    // BUG-75: Sync one-shot platform lost-picker data into the persistent
+    // queue independently of this editor's lifecycle, so pressing Back before
+    // retrieveLostData() returns never loses the recovered batch.
+    await picker.syncLostCameraImagesToQueue(storage: storage);
+    if (!mounted || _isPopping || _isDeleting) return;
+
+    final queue = await picker.readPendingLostMediaQueue();
+    if (!mounted || _isPopping || _isDeleting) return;
+    if (queue.isEmpty) {
+      return;
+    }
+
+    final repo = ref.read(noteRepositoryProvider);
+    for (final batch in queue) {
+      if (!mounted || _isDeleting || _isPopping) return;
+      final ownerId = batch.ownerNoteId;
+      var remaining = List<PickedMediaFile>.of(batch.files);
+
+      // BUG-55, BUG-65, BUG-67, BUG-72, BUG-73: Auto-attach ONLY when the
+      // persisted owner matches this exact note AND this note has no unreadable
+      // official body or draft, confirming ONLY after the draft is flushed to
+      // SQLite and holding _activeRecoveryCommit so Back waits cleanly.
+      if (ownerId == _noteId && _canInsertLostMediaIntoCurrentNote) {
+        remaining = await _runRecoveryCommit(() async {
+          final failed = await _insertAndPersistRecoveredImagesInCurrentNote(
+            batchId: batch.id,
+            files: remaining,
+          );
+          await picker.updatePendingLostMediaBatch(
+            batch.id,
+            failed,
+            storage: storage,
+          );
+          return failed;
+        });
+        if (!mounted || _isPopping || _isDeleting) return;
+        if (remaining.isEmpty) {
+          continue;
+        }
+      }
+
+      while (_canPresentRecoveryDialog && remaining.isNotEmpty) {
+        final originalNote = (ownerId != null && ownerId != _noteId)
+            ? await repo.getNoteById(ownerId)
+            : null;
+        final canInsertIntoOriginal = _isExistingNoteSafeForLostMedia(
+          originalNote,
+        );
+        final canInsertHere = _canInsertLostMediaIntoCurrentNote;
+        if (!mounted || !_canPresentRecoveryDialog) return;
+
+        final strings = AppStrings.of(context);
+        final choice = await showDialog<String>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            title: Text(strings.lostMediaDialogTitle),
+            content: Text(strings.lostMediaDialogBody(remaining.length)),
+            actions: [
+              TextButton(
+                key: const Key('lost_media_discard_button'),
+                onPressed: () => Navigator.of(ctx).pop('discard'),
+                child: Text(strings.lostMediaDiscard),
+              ),
+              TextButton(
+                key: const Key('lost_media_later_button'),
+                onPressed: () => Navigator.of(ctx).pop('later'),
+                child: Text(strings.lostMediaLater),
+              ),
+              if (canInsertIntoOriginal)
+                TextButton(
+                  key: const Key('lost_media_original_button'),
+                  onPressed: () => Navigator.of(ctx).pop('original'),
+                  child: Text(strings.lostMediaInsertOriginal),
+                ),
+              if (!canInsertHere)
+                FilledButton(
+                  key: const Key('lost_media_new_note_button'),
+                  onPressed: () => Navigator.of(ctx).pop('new_note'),
+                  child: Text(strings.lostMediaInsertNewNote),
+                )
+              else
+                FilledButton(
+                  key: const Key('lost_media_here_button'),
+                  onPressed: () => Navigator.of(ctx).pop('here'),
+                  child: Text(strings.lostMediaInsertHere),
+                ),
+            ],
+          ),
+        );
+        if (!mounted || _isPopping || _isDeleting) return;
+
+        // BUG-63 & BUG-68: System Back (choice == null) or "Later" preserves
+        // this batch and all remaining queued batches untouched.
+        if (choice == null || choice == 'later') {
+          await picker.updatePendingLostMediaBatch(
+            batch.id,
+            remaining,
+            storage: storage,
+          );
+          return;
+        }
+
+        if (choice == 'discard') {
+          await picker.removePendingLostMediaBatch(
+            batch.id,
+            storage: storage,
+          );
+          break;
+        }
+
+        List<PickedMediaFile> failed = remaining;
+        if (choice == 'here' && canInsertHere) {
+          failed = await _runRecoveryCommit(() async {
+            final res = await _insertAndPersistRecoveredImagesInCurrentNote(
+              batchId: batch.id,
+              files: remaining,
+            );
+            await picker.updatePendingLostMediaBatch(
+              batch.id,
+              res,
+              storage: storage,
+            );
+            return res;
+          });
+        } else if (choice == 'original' && ownerId != null) {
+          failed = await _runRecoveryCommit(() async {
+            final res = await _importImagesIntoExistingNote(
+              ownerId,
+              batch.id,
+              remaining,
+            );
+            await picker.updatePendingLostMediaBatch(
+              batch.id,
+              res,
+              storage: storage,
+            );
+            return res;
+          });
+        } else if (choice == 'new_note') {
+          failed = await _runRecoveryCommit(() async {
+            final res = await _importImagesIntoNewNote(batch.id, remaining);
+            await picker.updatePendingLostMediaBatch(
+              batch.id,
+              res,
+              storage: storage,
+            );
+            return res;
+          });
+        }
+
+        if (!mounted || _isPopping || _isDeleting) return;
+        remaining = failed;
+      }
+    }
+  }
+
+  /// Appends recovered images into another existing note while preserving any
+  /// active valid draft (BUG-61), skipping files already confirmed for
+  /// [batchId] (BUG-73), and returning ONLY files that failed so the caller
+  /// can retry failed files without duplicating saved ones (BUG-63).
+  Future<List<PickedMediaFile>> _importImagesIntoExistingNote(
+    String targetNoteId,
+    String batchId,
+    List<PickedMediaFile> picked,
+  ) async {
+    final repo = ref.read(noteRepositoryProvider);
+    final storage = ref.read(attachmentStorageProvider);
+    final target = await repo.getNoteById(targetNoteId);
+    if (!_isExistingNoteSafeForLostMedia(target)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text(AppStrings.of(context).saveFailed)),
+          );
+      }
+      return picked;
+    }
+
+    final safeTarget = target!;
+    final validDraft = NoteJsonCodec.tryDecodeDraft(safeTarget.draftJson);
+
+    // BUG-73: Check both SQLite recovery_receipts and target draft tokens so
+    // files already persisted in an earlier interrupted session are skipped.
+    final batchTokens = picked.map((f) => _recoveryToken(batchId, f)).toSet();
+    final confirmedTokens = <String>{
+      ...?validDraft?.confirmedRecoveryTokens,
+      ...await repo.getConfirmedRecoveryTokens(batchTokens),
+    };
+    final unconfirmed = <PickedMediaFile>[];
+    for (final file in picked) {
+      if (!confirmedTokens.contains(_recoveryToken(batchId, file))) {
+        unconfirmed.add(file);
+      }
+    }
+    if (unconfirmed.isEmpty) {
+      return const <PickedMediaFile>[];
+    }
+
+    final newEmbeds = <Map<String, dynamic>>[];
+    final importedPaths = <String>[];
+    final newlyConfirmedTokens = <String>{};
+    final failedFiles = <PickedMediaFile>[];
+    for (final file in unconfirmed) {
+      try {
+        final stored = await storage.importFile(
+          noteId: targetNoteId,
+          sourcePath: file.path,
+          kind: AttachmentKind.image,
+          originalFileName: file.name,
+        );
+        importedPaths.add(stored.relativePath);
+        newlyConfirmedTokens.add(_recoveryToken(batchId, file));
+        newEmbeds.add(<String, dynamic>{
+          'insert': <String, dynamic>{
+            NoteEmbedTypes.image: ImageEmbedData(
+              path: stored.relativePath,
+              name: stored.fileName,
+              sizeBytes: stored.sizeBytes,
+            ).toJsonString(),
+          },
+        });
+      } catch (_) {
+        failedFiles.add(file);
+      }
+    }
+
+    if (newEmbeds.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(AppStrings.of(context).attachmentImportFailed),
+            ),
+          );
+      }
+      return failedFiles;
+    }
+
+    final baseDeltaJson = validDraft?.bodyDeltaJson ?? safeTarget.bodyDeltaJson;
+    final ops = List<dynamic>.from(jsonDecode(baseDeltaJson) as List);
+    ops.addAll(newEmbeds);
+    ops.add(<String, dynamic>{'insert': '\n'});
+    final nextDeltaJson = jsonEncode(ops);
+    final now = DateTime.now();
+    final mergedTokens = <String>{
+      ...confirmedTokens,
+      ...newlyConfirmedTokens,
+    };
+
+    bool saved;
+    try {
+      if (validDraft != null) {
+        // BUG-61 & BUG-73: Preserve active draft (title, edits, strokes,
+        // pageWidth, existing draft attachments, and prior recovery tokens)
+        // while atomically recording the new recovery tokens.
+        saved = await repo.saveDraft(
+          baseNote: safeTarget,
+          draft: NoteDraft(
+            title: validDraft.title,
+            bodyDeltaJson: nextDeltaJson,
+            strokes: validDraft.strokes,
+            pageWidth: validDraft.pageWidth,
+            savedAt: now,
+            confirmedRecoveryTokens: mergedTokens,
+          ),
+        );
+      } else {
+        saved = await repo.saveNoteWithRecoveryReceipts(
+          safeTarget.copyWith(
+            bodyDeltaJson: nextDeltaJson,
+            plainFolded: NoteJsonCodec.foldPlainText(
+              safeTarget.title,
+              Note.extractSearchTextFromDeltaJson(nextDeltaJson),
+            ),
+            updatedAt: now,
+            clearDraft: true,
+          ),
+          newlyConfirmedTokens,
+        );
+      }
+    } catch (_) {
+      saved = false;
+    }
+
+    if (!saved) {
+      for (final path in importedPaths) {
+        try {
+          await storage.deleteFile(path);
+        } catch (_) {}
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text(AppStrings.of(context).saveFailed)),
+          );
+      }
+      return unconfirmed;
+    }
+
+    if (failedFiles.isNotEmpty && mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              AppStrings.of(
+                context,
+              ).attachmentPartialFailed(newEmbeds.length, failedFiles.length),
+            ),
+          ),
+        );
+    }
+    return failedFiles;
+  }
+
+  /// Creates a brand-new note for recovered photos when the target note has an
+  /// unreadable draft (BUG-65), skipping already-confirmed files for [batchId]
+  /// (BUG-73) and leaving the protected note untouched.
+  Future<List<PickedMediaFile>> _importImagesIntoNewNote(
+    String batchId,
+    List<PickedMediaFile> picked,
+  ) async {
+    final repo = ref.read(noteRepositoryProvider);
+    final storage = ref.read(attachmentStorageProvider);
+
+    final batchTokens = picked.map((f) => _recoveryToken(batchId, f)).toSet();
+    final confirmedTokens = await repo.getConfirmedRecoveryTokens(batchTokens);
+    final unconfirmed = <PickedMediaFile>[];
+    for (final file in picked) {
+      if (!confirmedTokens.contains(_recoveryToken(batchId, file))) {
+        unconfirmed.add(file);
+      }
+    }
+    if (unconfirmed.isEmpty) {
+      return const <PickedMediaFile>[];
+    }
+
+    final newNoteId = const Uuid().v4();
+    final newEmbeds = <Map<String, dynamic>>[];
+    final newlyConfirmedTokens = <String>{};
+    final failedFiles = <PickedMediaFile>[];
+    for (final file in unconfirmed) {
+      try {
+        final stored = await storage.importFile(
+          noteId: newNoteId,
+          sourcePath: file.path,
+          kind: AttachmentKind.image,
+          originalFileName: file.name,
+        );
+        newlyConfirmedTokens.add(_recoveryToken(batchId, file));
+        newEmbeds.add(<String, dynamic>{
+          'insert': <String, dynamic>{
+            NoteEmbedTypes.image: ImageEmbedData(
+              path: stored.relativePath,
+              name: stored.fileName,
+              sizeBytes: stored.sizeBytes,
+            ).toJsonString(),
+          },
+        });
+      } catch (_) {
+        failedFiles.add(file);
+      }
+    }
+
+    if (newEmbeds.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(AppStrings.of(context).attachmentImportFailed),
+            ),
+          );
+      }
+      return failedFiles;
+    }
+
+    final ops = <dynamic>[
+      ...newEmbeds,
+      <String, dynamic>{'insert': '\n'},
+    ];
+    final nextDeltaJson = jsonEncode(ops);
+    final now = DateTime.now();
+    bool saved;
+    try {
+      saved = await repo.saveNoteWithRecoveryReceipts(
+        Note(
+          id: newNoteId,
+          title: '',
+          bodyDeltaJson: nextDeltaJson,
+          strokes: const <Stroke>[],
+          pageWidth: _pageWidth,
+          plainFolded: '',
+          createdAt: now,
+          updatedAt: now,
+        ),
+        newlyConfirmedTokens,
+      );
+    } catch (_) {
+      saved = false;
+    }
+
+    if (!saved) {
+      try {
+        await storage.deleteNoteAttachments(newNoteId);
+      } catch (_) {}
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text(AppStrings.of(context).saveFailed)),
+          );
+      }
+      return unconfirmed;
+    }
+
+    if (failedFiles.isNotEmpty && mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              AppStrings.of(
+                context,
+              ).attachmentPartialFailed(newEmbeds.length, failedFiles.length),
+            ),
+          ),
+        );
+    }
+    return failedFiles;
   }
 
   Future<void> _handleInsertAudio() async {
@@ -650,6 +1653,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
     final docLen = _quillController.document.length;
     if (documentOffset < 0 || documentOffset >= docLen) return;
+    // BUG-59: Never push a duplicate no-op history step when payload is unchanged.
+    final leaf = _quillController.document
+        .querySegmentLeafNode(documentOffset)
+        .leaf;
+    if (leaf is Embed &&
+        leaf.value.type == updated.type &&
+        leaf.value.data == updated.data) {
+      return;
+    }
     history.runTextGroup(() {
       _replaceEmbed(documentOffset, 1, updated, _quillController.selection);
     });
@@ -663,8 +1675,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         _isPopping) {
       return;
     }
+    // BUG-58: Commit any pending cell edits before deleting the embed as its
+    // own separate history step.
+    _flushPendingTableEdits();
     final docLen = _quillController.document.length;
     if (documentOffset < 0 || documentOffset >= docLen) return;
+    history.breakTextMerge();
     history.runTextGroup(() {
       _replaceEmbed(
         documentOffset,
@@ -701,12 +1717,39 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     setState(() => _isCreatingCopy = true);
 
     final repo = ref.read(noteRepositoryProvider);
+    final storage = ref.read(attachmentStorageProvider);
+    final copyId = const Uuid().v4();
     final now = DateTime.now();
-    final plain = Note.extractPlainTextFromDeltaJson(bodyDeltaJson);
+
+    // BUG-54: Clone every unique image/audio attachment into the copy's own
+    // UUID folder and rewrite Delta paths before saving so deleting the
+    // original note never breaks the copy's media.
+    final hasSourceAttachments = Note.extractAttachmentPathsFromDeltaJson(
+      bodyDeltaJson,
+    ).isNotEmpty;
+    String rewrittenDeltaJson = bodyDeltaJson;
+    if (hasSourceAttachments) {
+      try {
+        rewrittenDeltaJson = await storage.cloneDeltaAttachments(
+          targetNoteId: copyId,
+          bodyDeltaJson: bodyDeltaJson,
+        );
+      } catch (_) {
+        if (!mounted) return;
+        setState(() => _isCreatingCopy = false);
+        final strings = AppStrings.of(context);
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(strings.saveFailed)));
+        return;
+      }
+    }
+
+    final plain = Note.extractSearchTextFromDeltaJson(rewrittenDeltaJson);
     final copyNote = Note(
-      id: const Uuid().v4(),
+      id: copyId,
       title: title,
-      bodyDeltaJson: bodyDeltaJson,
+      bodyDeltaJson: rewrittenDeltaJson,
       strokes: strokes,
       pageWidth: pageWidth,
       plainFolded: NoteJsonCodec.foldPlainText(title, plain),
@@ -715,7 +1758,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     );
 
     if (copyNote.isContentEmpty) {
-      if (route == null || !route.isCurrent) return;
+      if (hasSourceAttachments) {
+        try {
+          await storage.deleteNoteAttachments(copyId);
+        } catch (_) {}
+      }
+      if (!mounted || route == null || !route.isCurrent) return;
       _isPopping = true;
       await _openCopyRoute(
         noteId: null,
@@ -730,6 +1778,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       saved = await repo.saveNote(copyNote);
     } catch (_) {
       saved = false;
+    }
+
+    if (!saved && hasSourceAttachments) {
+      try {
+        await storage.deleteNoteAttachments(copyId);
+      } catch (_) {}
     }
 
     if (!mounted) return;
@@ -807,7 +1861,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         (_hasUnreadableOfficialBody && _originalRawBodyDeltaJson != null)
         ? _originalRawBodyDeltaJson!
         : jsonEncode(_quillController.document.toDelta().toJson());
-    final plain = Note.extractPlainTextFromDeltaJson(deltaJson);
+    final plain = Note.extractSearchTextFromDeltaJson(deltaJson);
     return Note(
       id: _noteId,
       title: _titleController.text,
@@ -845,6 +1899,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   void _onQuillDocChangeForSearch(DocChange docChange) {
     if (_isHydrating) return;
+    _bodyMutationEpoch++;
     final textChanged = _searchController.onBodyDelta(docChange.change);
     if (!textChanged && _searchController.isOpen && _searchController.hasHits) {
       // Pure style/heading/list change: text hits are unchanged, but visual
@@ -1182,8 +2237,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     // the editor stays alive until delete finishes and returns the Undo Note
     // (BUG-18).
     if (_isDeleting || _deletedSuccessfully || _isPopping) return;
+    final route = ModalRoute.of(context);
     _flushPendingTableEdits();
     _isPopping = true;
+
+    // BUG-72: Wait for any in-flight recovery commit (SQLite draft write +
+    // editor embed insertion + queue update) so official save includes the
+    // recovered image and no recovery dialog can open over the popping route.
+    final pendingRecovery = _activeRecoveryCommit;
+    if (pendingRecovery != null) {
+      await pendingRecovery;
+    }
 
     final saver = _autoSaver;
     var saveFailed = false;
@@ -1211,8 +2275,57 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       return;
     }
 
+    // BUG-56: Once official save (or empty-note discard) succeeds and we are
+    // leaving the editor (ending this Undo session), prune any attachment files
+    // in this note's folder that are no longer referenced by official/draft DB.
+    if (!_isLoading && !_hasUnreadableOfficialBody) {
+      final repo = ref.read(noteRepositoryProvider);
+      final storage = ref.read(attachmentStorageProvider);
+      final noteId = _noteId;
+      unawaited(_pruneOrphanedAttachments(repo, storage, noteId));
+    }
+
     if (mounted) {
-      Navigator.of(context).pop();
+      if (route != null && route.isCurrent) {
+        Navigator.of(context).pop();
+      } else {
+        // Never leave _isPopping stuck true if route was not popped (BUG-72).
+        _isPopping = false;
+      }
+    }
+  }
+
+  Future<void> _pruneOrphanedAttachments(
+    NoteRepository repo,
+    AttachmentStorage storage,
+    String noteId,
+  ) async {
+    try {
+      final stored = await repo.getNoteById(noteId);
+      final keepPaths = <String>{};
+      if (stored != null) {
+        // BUG-62: If either the official Delta or a stored draft cannot be
+        // decoded completely (e.g. future schema version or partial corruption),
+        // skip pruning so referenced attachments are never deleted by mistake.
+        if (NoteJsonCodec.tryParseDeltaJson(stored.bodyDeltaJson) == null) {
+          return;
+        }
+        keepPaths.addAll(
+          Note.extractAttachmentPathsFromDeltaJson(stored.bodyDeltaJson),
+        );
+        if (stored.draftJson != null) {
+          final draft = NoteJsonCodec.tryDecodeDraft(stored.draftJson);
+          if (draft == null) {
+            return;
+          }
+          keepPaths.addAll(
+            Note.extractAttachmentPathsFromDeltaJson(draft.bodyDeltaJson),
+          );
+        }
+      }
+      await storage.pruneNoteAttachments(noteId, keepPaths);
+    } catch (_) {
+      // Ignore storage/platform errors during background orphan cleanup.
     }
   }
 
@@ -1430,8 +2543,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                   onPressed:
                                       (!_isDeleting &&
                                           !_hasUnreadableOfficialBody &&
-                                          history.canUndo)
-                                      ? history.undo
+                                          (history.canUndo ||
+                                              _hasPendingTableEdits))
+                                      ? _performUndo
                                       : null,
                                 ),
                                 IconButton(
@@ -1442,7 +2556,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                       (!_isDeleting &&
                                           !_hasUnreadableOfficialBody &&
                                           history.canRedo)
-                                      ? history.redo
+                                      ? _performRedo
                                       : null,
                                 ),
                               ],
@@ -1721,6 +2835,30 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                       customStyles: buildChalfEditorStyles(
                                         theme,
                                       ),
+                                      contentInsertionConfiguration:
+                                          _hasUnreadableOfficialBody
+                                          ? null
+                                          : ContentInsertionConfiguration(
+                                              onContentInserted:
+                                                  _handleKeyboardInsertedContent,
+                                              allowedMimeTypes: const <String>[
+                                                'image/png',
+                                                'image/jpeg',
+                                                'image/jpg',
+                                                'image/webp',
+                                                'image/gif',
+                                                'image/heic',
+                                                'image/heif',
+                                              ],
+                                            ),
+                                      contextMenuBuilder:
+                                          (menuContext, rawEditorState) =>
+                                              _EditorContextMenu(
+                                                rawEditorState: rawEditorState,
+                                                clipboardService: ref.read(
+                                                  systemClipboardServiceProvider,
+                                                ),
+                                              ),
                                       embedBuilders: <EmbedBuilder>[
                                         NoteImageEmbedBuilder(
                                           onUpdate: _updateEmbed,
@@ -1762,6 +2900,14 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                                       onMutated: onMutated,
                                                     );
                                               },
+                                          onPendingEditsChanged:
+                                              _onPendingTableEditsChanged,
+                                          searchHighlightsForTable:
+                                              _tableSearchHighlightsFor,
+                                          activeSearchCellForTable:
+                                              _activeSearchCellFor,
+                                          searchNavigationEpoch:
+                                              _searchController.navigationEpoch,
                                         ),
                                       ],
                                       onTapUp: (details, _) => _handleTapToType(
@@ -1839,14 +2985,14 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                         UndoTextIntent:
                                             CallbackAction<UndoTextIntent>(
                                               onInvoke: (_) {
-                                                _history?.undo();
+                                                _performUndo();
                                                 return null;
                                               },
                                             ),
                                         RedoTextIntent:
                                             CallbackAction<RedoTextIntent>(
                                               onInvoke: (_) {
-                                                _history?.redo();
+                                                _performRedo();
                                                 return null;
                                               },
                                             ),
@@ -1966,6 +3112,70 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           );
         },
       ),
+    );
+  }
+}
+
+/// Ensures the selection context menu includes the standard Paste action when
+/// the system clipboard contains an image without plain text (since Flutter's
+/// default [ClipboardStatusNotifier] only checks for plain-text strings).
+class _EditorContextMenu extends StatefulWidget {
+  const _EditorContextMenu({
+    required this.rawEditorState,
+    required this.clipboardService,
+  });
+
+  final QuillRawEditorState rawEditorState;
+  final SystemClipboardService clipboardService;
+
+  @override
+  State<_EditorContextMenu> createState() => _EditorContextMenuState();
+}
+
+class _EditorContextMenuState extends State<_EditorContextMenu> {
+  bool _hasClipboardImage = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkClipboardImage();
+  }
+
+  Future<void> _checkClipboardImage() async {
+    if (!widget.rawEditorState.pasteEnabled) return;
+    final hasImage = await widget.clipboardService.hasClipboardImage();
+    if (mounted && hasImage != _hasClipboardImage) {
+      setState(() => _hasClipboardImage = hasImage);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final raw = widget.rawEditorState;
+    final items = List<ContextMenuButtonItem>.of(raw.contextMenuButtonItems);
+    final hasPaste = items.any(
+      (item) => item.type == ContextMenuButtonType.paste,
+    );
+    if (!hasPaste && _hasClipboardImage && raw.pasteEnabled) {
+      final pasteItem = ContextMenuButtonItem(
+        type: ContextMenuButtonType.paste,
+        onPressed: () {
+          raw.hideToolbar();
+          raw.pasteText(SelectionChangedCause.toolbar);
+        },
+      );
+      final copyIndex = items.indexWhere(
+        (item) => item.type == ContextMenuButtonType.copy,
+      );
+      if (copyIndex >= 0) {
+        items.insert(copyIndex + 1, pasteItem);
+      } else {
+        items.insert(0, pasteItem);
+      }
+    }
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: raw.contextMenuAnchors,
+      buttonItems: items,
     );
   }
 }
