@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -14,6 +15,9 @@ import '../../domain/note.dart';
 import '../../domain/stroke.dart';
 import 'editor_auto_saver.dart';
 import 'history/unified_history.dart';
+import 'search/editor_search_bar.dart';
+import 'search/note_search_controller.dart';
+import 'search/search_highlight_layer.dart';
 import 'text/presets.dart';
 import 'text/rich_text_controller.dart';
 import 'text/tap_to_type.dart';
@@ -25,11 +29,41 @@ class _ToggleFormatIntent extends Intent {
   final Attribute<bool?> attribute;
 }
 
+class _OpenSearchIntent extends Intent {
+  const _OpenSearchIntent();
+}
+
+/// Result returned when [EditorScreen] closes back to its caller (BUG-44).
+sealed class EditorCloseResult {
+  const EditorCloseResult();
+}
+
+/// Returned when the user deleted the note inside [EditorScreen] so
+/// [NoteListScreen] can show the Undo snackbar.
+class EditorDeletedResult extends EditorCloseResult {
+  const EditorDeletedResult(this.deletedNote);
+
+  final Note deletedNote;
+}
+
+/// Returned when the user created an editable copy from a protected note so
+/// [NoteListScreen] opens the copy on the same navigation loop and retains
+/// Undo-on-delete handling for the new copy (BUG-44).
+class EditorOpenCopyResult extends EditorCloseResult {
+  const EditorOpenCopyResult({this.noteId});
+
+  /// Null opens a brand-new blank editor.
+  final String? noteId;
+}
+
 class EditorScreen extends ConsumerStatefulWidget {
-  const EditorScreen({super.key, this.noteId});
+  const EditorScreen({super.key, this.noteId, this.initialSearchQuery});
 
   /// Null means creating a brand-new note (not persisted until non-empty).
   final String? noteId;
+
+  /// Optional search phrase carried over from the note-list search bar (R10).
+  final String? initialSearchQuery;
 
   @override
   ConsumerState<EditorScreen> createState() => _EditorScreenState();
@@ -45,6 +79,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   final GlobalKey<EditorState> _editorKey = GlobalKey<EditorState>();
   final _formatBarKey = GlobalKey<BottomFormatBarState>();
   final GlobalKey _viewportKey = GlobalKey();
+  final GlobalKey _titleFieldKey = GlobalKey();
+  final FocusNode _searchFocusNode = FocusNode();
 
   late String _noteId;
   late DateTime _createdAt;
@@ -54,11 +90,29 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   EditorAutoSaver? _autoSaver;
   UnifiedHistory? _history;
   RichTextController? _richTextController;
+  late final NoteSearchController _searchController;
+  StreamSubscription<DocChange>? _searchDocChangesSub;
+  final Map<int, List<Rect>> _cachedTitleHitRects = <int, List<Rect>>{};
+  final Map<int, List<Rect>> _cachedBodyHitRects = <int, List<Rect>>{};
+  int _cachedHitsVersion = -1;
+  int _highlightPaintVersion = 0;
+  (double, double, double)? _lastHighlightLayoutKey;
+  double? _lastViewportHeight;
+  (double, double)? _visibleBodyLocalYRange;
+  int _lastScrolledNavigationEpoch = -1;
+  bool _forceScrollCheckOnLayout = false;
+  bool _pendingHighlightLayout = false;
+  bool _pendingHighlightScroll = false;
   SaveStatus _saveStatus = SaveStatus.idle;
   bool _isLoading = true;
   bool _isHydrating = false;
   bool _recoveredDraft = false;
+  bool _hasUnreadableOfficialBody = false;
+  bool _hasExtractablePlainText = false;
+  String? _originalRawBodyDeltaJson;
+  NoteDraft? _conflictingDraft;
   bool _isPopping = false;
+  bool _isCreatingCopy = false;
   bool _isDeleting = false;
   bool _deletedSuccessfully = false;
   double _lastKeyboardInset = 0;
@@ -69,6 +123,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _quillController = QuillController.basic();
+    _searchController = NoteSearchController(
+      readSnapshot: () => (
+        _titleController.text,
+        _quillController.document.toPlainText(),
+      ),
+    );
+    _searchController.addListener(_onSearchStateChanged);
+    _searchFocusNode.addListener(_onSearchFocusChanged);
+    _pageScrollController.addListener(_onPageScrolled);
     _loadInitialNote();
   }
 
@@ -90,26 +153,89 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         _createdAt = existing.createdAt;
         _pageWidth = existing.pageWidth;
 
+        final parsedOfficial = NoteJsonCodec.tryParseDeltaJson(
+          existing.bodyDeltaJson,
+        );
         final draft = NoteJsonCodec.tryDecodeDraft(existing.draftJson);
-        if (draft != null) {
+        final draftDoc = draft == null
+            ? null
+            : NoteJsonCodec.tryParseDeltaJson(draft.bodyDeltaJson);
+
+        if (parsedOfficial == null) {
+          // BUG-40, BUG-42, BUG-43: Always evaluate the official note's
+          // readability BEFORE auto-recovering any draft. When the official
+          // Delta cannot be safely parsed in this app version, stay in
+          // read-only protection mode, preserve both official data and any
+          // valid draft without auto-saving, and offer non-destructive copy
+          // actions instead of overwriting the original row.
+          _hasUnreadableOfficialBody = true;
+          _originalRawBodyDeltaJson = existing.bodyDeltaJson;
+          _conflictingDraft = (draft != null && draftDoc != null)
+              ? draft
+              : null;
+          _recoveredDraft = false;
+
+          final extracted = Note.extractPlainTextFromDeltaJson(
+            existing.bodyDeltaJson,
+          );
+          _hasExtractablePlainText = extracted.trim().isNotEmpty;
+          final fallbackPlain = _hasExtractablePlainText
+              ? (extracted.endsWith('\n') ? extracted : '$extracted\n')
+              : '\n';
+
+          _titleController.text = existing.title;
+          _strokes = existing.strokes;
+          final fallbackDoc = Document.fromJson(<Map<String, dynamic>>[
+            <String, dynamic>{'insert': fallbackPlain},
+          ]);
+          _quillController = QuillController(
+            document: fallbackDoc,
+            selection: const TextSelection.collapsed(offset: 0),
+            readOnly: true,
+          );
+        } else if (draft != null && draftDoc != null) {
+          _hasUnreadableOfficialBody = false;
+          _hasExtractablePlainText = false;
+          _originalRawBodyDeltaJson = null;
+          _conflictingDraft = null;
           _recoveredDraft = true;
           _titleController.text = draft.title;
           _strokes = draft.strokes;
           _pageWidth = draft.pageWidth;
-          _quillController = _controllerFromDeltaJson(draft.bodyDeltaJson);
+          _quillController = QuillController(
+            document: draftDoc,
+            selection: const TextSelection.collapsed(offset: 0),
+          );
         } else {
+          // BUG-37: Malformed or schema-invalid draft_json must fall back to
+          // the official note without marking _recoveredDraft, so Back/paused
+          // will never overwrite the official note with blank defaults.
+          if (existing.draftJson != null) {
+            unawaited(repo.repairCorruptedDraftIndex(existing.id));
+          }
+          _hasUnreadableOfficialBody = false;
+          _hasExtractablePlainText = false;
+          _originalRawBodyDeltaJson = null;
+          _conflictingDraft = null;
           _titleController.text = existing.title;
           _strokes = existing.strokes;
-          _quillController = _controllerFromDeltaJson(existing.bodyDeltaJson);
+          _quillController = QuillController(
+            document: parsedOfficial,
+            selection: const TextSelection.collapsed(offset: 0),
+          );
         }
       } else {
         _noteId = widget.noteId ?? const Uuid().v4();
         _createdAt = now;
+        _hasUnreadableOfficialBody = false;
+        _hasExtractablePlainText = false;
+        _originalRawBodyDeltaJson = null;
+        _conflictingDraft = null;
         _titleController.text = '';
         _strokes = const <Stroke>[];
         _quillController = QuillController.basic();
       }
-      _lastTitle = _titleController.text;
+      _lastTitleValue = _titleController.value;
     } finally {
       _isHydrating = false;
       previousController.dispose();
@@ -142,30 +268,149 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
     _titleController.addListener(_onTitleChanged);
     _quillController.addListener(_onBodyChanged);
+    _searchDocChangesSub?.cancel();
+    _searchDocChangesSub = _quillController.document.changes.listen(
+      _onQuillDocChangeForSearch,
+    );
 
     if (mounted) {
       setState(() => _isLoading = false);
+      final initialQuery = widget.initialSearchQuery?.trim();
+      if (initialQuery != null && initialQuery.isNotEmpty) {
+        _searchController.open(initialQuery: initialQuery);
+      }
     }
   }
 
-  QuillController _controllerFromDeltaJson(String deltaJson) {
-    try {
-      final decoded = jsonDecode(deltaJson);
-      if (decoded is List && decoded.isNotEmpty) {
-        final doc = Document.fromJson(decoded);
-        return QuillController(
-          document: doc,
-          selection: const TextSelection.collapsed(offset: 0),
-        );
-      }
-    } catch (_) {
-      // Fallback to empty document if corrupted.
+  /// Shared non-destructive copy flow for both plain-text recovery and
+  /// conflicting-draft copy (BUG-44, BUG-46, BUG-47):
+  /// - Guards against concurrent / double taps before the first await
+  /// - Catches both `false` returns and thrown exceptions from `saveNote`
+  /// - Delegates opening the new copy to `NoteListScreen` (via
+  ///   [EditorOpenCopyResult]) so deleting the copy keeps Undo SnackBar support
+  Future<void> _saveAndOpenCopy({
+    required String title,
+    required String bodyDeltaJson,
+    required List<Stroke> strokes,
+    required double pageWidth,
+  }) async {
+    if (!_hasUnreadableOfficialBody ||
+        _isCreatingCopy ||
+        _isDeleting ||
+        _isPopping) {
+      return;
     }
-    return QuillController.basic();
+
+    final route = ModalRoute.of(context);
+    final wasStandalone = !Navigator.of(context).canPop();
+    setState(() => _isCreatingCopy = true);
+
+    final repo = ref.read(noteRepositoryProvider);
+    final now = DateTime.now();
+    final plain = Note.extractPlainTextFromDeltaJson(bodyDeltaJson);
+    final copyNote = Note(
+      id: const Uuid().v4(),
+      title: title,
+      bodyDeltaJson: bodyDeltaJson,
+      strokes: strokes,
+      pageWidth: pageWidth,
+      plainFolded: NoteJsonCodec.foldPlainText(title, plain),
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    if (copyNote.isContentEmpty) {
+      if (route == null || !route.isCurrent) return;
+      _isPopping = true;
+      await _openCopyRoute(
+        noteId: null,
+        route: route,
+        wasStandalone: wasStandalone,
+      );
+      return;
+    }
+
+    bool saved;
+    try {
+      saved = await repo.saveNote(copyNote);
+    } catch (_) {
+      saved = false;
+    }
+
+    if (!mounted) return;
+    if (!saved) {
+      setState(() => _isCreatingCopy = false);
+      final strings = AppStrings.of(context);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(strings.saveFailed)));
+      return;
+    }
+
+    if (route == null || !route.isCurrent) return;
+    _isPopping = true;
+    await _openCopyRoute(
+      noteId: copyNote.id,
+      route: route,
+      wasStandalone: wasStandalone,
+    );
+  }
+
+  Future<void> _openCopyRoute({
+    required String? noteId,
+    required ModalRoute<dynamic>? route,
+    required bool wasStandalone,
+  }) async {
+    if (!mounted || route == null || !route.isCurrent) return;
+    final navigator = Navigator.of(context);
+    if (!wasStandalone) {
+      navigator.pop<EditorCloseResult?>(EditorOpenCopyResult(noteId: noteId));
+    } else {
+      await navigator.pushReplacement<EditorCloseResult?, EditorCloseResult?>(
+        MaterialPageRoute<EditorCloseResult?>(
+          builder: (_) => EditorScreen(noteId: noteId),
+        ),
+      );
+    }
+  }
+
+  /// Non-destructively creates a brand-new editable plain-text copy from the
+  /// extracted text of an unreadable note, leaving the original DB row intact
+  /// (BUG-43). Disabled when no text could be extracted.
+  Future<void> _createPlainTextCopy() async {
+    if (!_hasExtractablePlainText) return;
+    final plain = _quillController.document.toPlainText();
+    final normalizedPlain = plain.endsWith('\n') ? plain : '$plain\n';
+    final copyDeltaJson = jsonEncode(<Map<String, dynamic>>[
+      <String, dynamic>{'insert': normalizedPlain},
+    ]);
+    await _saveAndOpenCopy(
+      title: _titleController.text,
+      bodyDeltaJson: copyDeltaJson,
+      strokes: const <Stroke>[],
+      pageWidth: _pageWidth,
+    );
+  }
+
+  /// Non-destructively opens a conflicting valid draft as a brand-new editable
+  /// note copy, preserving the original unreadable note and its draft row
+  /// untouched in SQLite (BUG-42).
+  Future<void> _openConflictingDraftAsCopy() async {
+    final draft = _conflictingDraft;
+    if (draft == null) return;
+    await _saveAndOpenCopy(
+      title: draft.title,
+      bodyDeltaJson: draft.bodyDeltaJson,
+      strokes: draft.strokes,
+      pageWidth: draft.pageWidth,
+    );
   }
 
   Note _buildNoteSnapshot(DateTime now) {
-    final deltaJson = jsonEncode(_quillController.document.toDelta().toJson());
+    final deltaJson = (_hasUnreadableOfficialBody &&
+            _originalRawBodyDeltaJson != null)
+        ? _originalRawBodyDeltaJson!
+        : jsonEncode(_quillController.document.toDelta().toJson());
     final plain = _quillController.document.toPlainText();
     return Note(
       id: _noteId,
@@ -179,16 +424,263 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     );
   }
 
-  String _lastTitle = '';
+  TextEditingValue _lastTitleValue = TextEditingValue.empty;
   void _onTitleChanged() {
-    if (_isHydrating || _lastTitle == _titleController.text) return;
-    _lastTitle = _titleController.text;
-    _autoSaver?.markDirty();
+    if (_isHydrating) return;
+    final current = _titleController.value;
+    if (_lastTitleValue.text == current.text) {
+      // Selection-only move: track latest selection for BUG-32 disambiguation
+      // without marking the note dirty.
+      _lastTitleValue = current;
+      return;
+    }
+    final previous = _lastTitleValue;
+    _lastTitleValue = current;
+    if (!_hasUnreadableOfficialBody) {
+      _autoSaver?.markDirty();
+    }
+    _searchController.onTitleValueChanged(previous, current);
   }
 
   void _onDocumentMutated() {
-    if (_isHydrating) return;
+    if (_isHydrating || _hasUnreadableOfficialBody) return;
     _autoSaver?.markDirty();
+  }
+
+  void _onQuillDocChangeForSearch(DocChange docChange) {
+    if (_isHydrating) return;
+    final textChanged = _searchController.onBodyDelta(docChange.change);
+    if (!textChanged && _searchController.isOpen && _searchController.hasHits) {
+      // Pure style/heading/list change: text hits are unchanged, but visual
+      // layout coordinates may shift, so invalidate highlight geometry cache.
+      _invalidateHighlightCache();
+      _cachedHitsVersion = _searchController.hitsVersion;
+      _scheduleRecomputeHighlights(scrollToActive: false);
+    }
+  }
+
+  void _openSearchBar() {
+    if (_isLoading || _isDeleting) return;
+    _formatBarKey.currentState?.closePopup();
+    if (!_searchController.isOpen) {
+      _searchController.open();
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _searchFocusNode.requestFocus();
+    });
+  }
+
+  void _onSearchFocusChanged() {
+    if (mounted && _searchController.isOpen) {
+      setState(() {});
+    }
+  }
+
+  void _onPageScrolled() {
+    if (!mounted || !_searchController.isOpen || !_searchController.hasHits) {
+      return;
+    }
+    // Incrementally measure newly visible hits and update visible paint cull
+    // window when scrolling large notes (PERF-4).
+    _scheduleRecomputeHighlights(scrollToActive: false);
+  }
+
+  void _invalidateHighlightCache() {
+    _cachedTitleHitRects.clear();
+    _cachedBodyHitRects.clear();
+    _cachedHitsVersion = -1;
+    _visibleBodyLocalYRange = null;
+    _highlightPaintVersion++;
+  }
+
+  void _onSearchStateChanged() {
+    if (!mounted) return;
+    if (!_searchController.isOpen || !_searchController.hasHits) {
+      if (_cachedTitleHitRects.isNotEmpty || _cachedBodyHitRects.isNotEmpty) {
+        _invalidateHighlightCache();
+      }
+      setState(() {});
+      return;
+    }
+
+    // Invalidate geometry cache ONLY when the hits list itself changed (PERF-4).
+    if (_cachedHitsVersion != _searchController.hitsVersion) {
+      _invalidateHighlightCache();
+      _cachedHitsVersion = _searchController.hitsVersion;
+    }
+    final navChanged =
+        _lastScrolledNavigationEpoch != _searchController.navigationEpoch;
+    setState(() {});
+    _scheduleRecomputeHighlights(scrollToActive: navChanged);
+  }
+
+  void _scheduleRecomputeHighlights({required bool scrollToActive}) {
+    if (scrollToActive) {
+      _pendingHighlightScroll = true;
+    }
+    if (_pendingHighlightLayout) return;
+    _pendingHighlightLayout = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pendingHighlightLayout = false;
+      final shouldScroll = _pendingHighlightScroll;
+      _pendingHighlightScroll = false;
+      if (!mounted || !_searchController.isOpen || !_searchController.hasHits) {
+        return;
+      }
+      _recomputeHighlights(scrollToActive: shouldScroll);
+    });
+  }
+
+  void _recomputeHighlights({required bool scrollToActive}) {
+    if (!mounted) return;
+    final hits = _searchController.hits;
+    final activeIdx = _searchController.currentIndex;
+    final activeHit = _searchController.activeHit;
+    if (hits.isEmpty) return;
+
+    var mutated = false;
+
+    // 1. Title highlight rects (cached per hitsVersion + layoutKey)
+    Rect? activeTitleRect;
+    final titleRender =
+        _titleFieldKey.currentContext?.findRenderObject() as RenderBox?;
+    if (titleRender != null && titleRender.hasSize) {
+      if (_cachedTitleHitRects.isEmpty && hits.any((h) => h.hasTitle)) {
+        final theme = Theme.of(context);
+        final titleStyle =
+            theme.textTheme.headlineSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.4,
+              color: theme.colorScheme.onSurface,
+            ) ??
+            const TextStyle(fontSize: 24, fontWeight: FontWeight.w700);
+        final (rectsMap, activeRect) = computeTitleHighlightRects(
+          title: _titleController.text,
+          style: titleStyle,
+          textScaler: MediaQuery.textScalerOf(context),
+          textDirection: Directionality.of(context),
+          maxWidth: titleRender.size.width,
+          topPadding: 8.0,
+          allHits: hits,
+          activeIndex: activeIdx,
+        );
+        if (rectsMap.isNotEmpty) {
+          _cachedTitleHitRects.addAll(rectsMap);
+          mutated = true;
+        }
+        activeTitleRect = activeRect;
+      } else {
+        final cached = _cachedTitleHitRects[activeIdx];
+        if (cached != null && cached.isNotEmpty) {
+          activeTitleRect = cached.first;
+        }
+      }
+    }
+
+    // 2. Body highlight rects (viewport-prioritized + cached per hit, PERF-4, BUG-31)
+    Rect? activeBodyRect;
+    var hasMoreHighlightWork = false;
+    final editorState = _editorKey.currentState;
+    if (editorState != null) {
+      Rect? viewportGlobal;
+      final viewportBox =
+          _viewportKey.currentContext?.findRenderObject() as RenderBox?;
+      if (viewportBox != null && viewportBox.hasSize) {
+        viewportGlobal =
+            viewportBox.localToGlobal(Offset.zero) & viewportBox.size;
+        final editorOriginY =
+            editorState.renderEditor.localToGlobal(Offset.zero).dy;
+        final newYRange = (
+          viewportGlobal.top - editorOriginY - 64.0,
+          viewportGlobal.bottom - editorOriginY + 64.0,
+        );
+        if (_visibleBodyLocalYRange != newYRange) {
+          _visibleBodyLocalYRange = newYRange;
+          mutated = true;
+        }
+      }
+
+      final result = measureVisibleBodyHits(
+        renderEditor: editorState.renderEditor,
+        bodyPlain: _quillController.document.toPlainText(),
+        allHits: hits,
+        activeIndex: activeIdx,
+        cache: _cachedBodyHitRects,
+        viewportGlobalRect: viewportGlobal,
+      );
+      if (result.mutated) mutated = true;
+      activeBodyRect = result.activeRect;
+      hasMoreHighlightWork = result.hasMoreWork;
+    }
+
+    if (mutated) {
+      _highlightPaintVersion++;
+      setState(() {});
+    }
+
+    // BUG-31: Continue measuring on the next frame if more visible/buffer hits
+    // remain unmeasured so stationary views always paint 100% of visible hits.
+    if (hasMoreHighlightWork) {
+      _scheduleRecomputeHighlights(scrollToActive: false);
+    }
+
+    final navChanged =
+        _lastScrolledNavigationEpoch != _searchController.navigationEpoch;
+    final forceLayoutCheck = _forceScrollCheckOnLayout;
+    _forceScrollCheckOnLayout = false;
+
+    if ((scrollToActive && navChanged) || forceLayoutCheck) {
+      _lastScrolledNavigationEpoch = _searchController.navigationEpoch;
+      if (activeHit != null) {
+        if (activeHit.hasTitle &&
+            activeTitleRect != null &&
+            titleRender != null) {
+          _scrollRectIntoView(titleRender, activeTitleRect);
+        } else if (activeHit.hasBody &&
+            activeBodyRect != null &&
+            editorState != null) {
+          _scrollRectIntoView(editorState.renderEditor, activeBodyRect);
+        }
+      }
+    }
+  }
+
+  void _scrollRectIntoView(RenderBox targetBox, Rect localRect) {
+    if (!mounted || !_pageScrollController.hasClients) return;
+    final viewportBox =
+        _viewportKey.currentContext?.findRenderObject() as RenderBox?;
+    if (viewportBox == null || !viewportBox.hasSize) return;
+
+    final globalTop = targetBox.localToGlobal(localRect.topLeft).dy;
+    final globalBottom = targetBox.localToGlobal(localRect.bottomLeft).dy;
+    final viewportTop = viewportBox.localToGlobal(Offset.zero).dy;
+    final viewportBottom = viewportTop + viewportBox.size.height;
+    final viewportHeight = viewportBottom - viewportTop;
+    // Scale margin down gracefully in ultra-compact landscape viewports (BUG-30).
+    final margin = math.min(
+      48.0,
+      math.max(4.0, (viewportHeight - localRect.height) * 0.25),
+    );
+
+    final currentScroll = _pageScrollController.offset;
+    final maxScroll = _pageScrollController.position.maxScrollExtent;
+
+    double? targetScroll;
+    if (globalBottom + margin > viewportBottom) {
+      final delta = (globalBottom + margin) - viewportBottom;
+      targetScroll = (currentScroll + delta).clamp(0.0, maxScroll);
+    } else if (globalTop - margin < viewportTop) {
+      final delta = (globalTop - margin) - viewportTop;
+      targetScroll = (currentScroll + delta).clamp(0.0, maxScroll);
+    }
+
+    if (targetScroll != null && (targetScroll - currentScroll).abs() > 1.0) {
+      _pageScrollController.animateTo(
+        targetScroll,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+      );
+    }
   }
 
   void _onBodyChanged() {
@@ -199,7 +691,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 
   bool _handleTapToType(Offset globalPosition) {
-    if (_isDeleting || _deletedSuccessfully || _history == null) return false;
+    if (_isDeleting ||
+        _deletedSuccessfully ||
+        _hasUnreadableOfficialBody ||
+        _history == null) {
+      return false;
+    }
     final result = TapToTypeHelper.handleTap(
       globalTapPosition: globalPosition,
       editorKey: _editorKey,
@@ -268,30 +765,60 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused &&
         !_isDeleting &&
-        !_deletedSuccessfully) {
+        !_deletedSuccessfully &&
+        !_hasUnreadableOfficialBody) {
       _autoSaver?.saveOfficial();
     }
   }
 
   Future<void> _handleBackNavigation() async {
+    // Block AppBar Back and system Back while a copy save is in flight so the
+    // editor route cannot pop before copy navigation completes (BUG-48).
+    if (_isCreatingCopy) return;
     if (_formatBarKey.currentState?.closePopup() ?? false) return;
+    if (_searchController.isOpen) {
+      _searchController.close();
+      return;
+    }
     // Block both AppBar Back and system Back while deletion is in flight so
     // the editor stays alive until delete finishes and returns the Undo Note
     // (BUG-18).
     if (_isDeleting || _deletedSuccessfully || _isPopping) return;
     _isPopping = true;
+
     final saver = _autoSaver;
-    if (saver != null) {
-      do {
-        if (!await saver.saveOfficial()) break;
-      } while (mounted && saver.isDirty);
+    var saveFailed = false;
+    if (saver != null && !_hasUnreadableOfficialBody) {
+      while (mounted) {
+        final outcome = await saver.saveOfficialWithOutcome();
+        if (outcome == OfficialSaveOutcome.failed) {
+          saveFailed = true;
+          break;
+        }
+        if (!saver.isDirty) break;
+      }
     }
+
+    // BUG-41: If persisting failed, keep the editor and unsaved content open,
+    // reset _isPopping so the user can retry/copy/edit, and show an error.
+    if (saveFailed) {
+      _isPopping = false;
+      if (mounted) {
+        final strings = AppStrings.of(context);
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(strings.saveFailed)));
+      }
+      return;
+    }
+
     if (mounted) {
       Navigator.of(context).pop();
     }
   }
 
   Future<void> _deleteCurrentNote() async {
+    if (_isCreatingCopy) return;
     if (_formatBarKey.currentState?.closePopup() ?? false) return;
     if (_isDeleting || _deletedSuccessfully || _isPopping) return;
 
@@ -311,7 +838,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       _deletedSuccessfully = true;
       _isPopping = true;
       if (mounted) {
-        Navigator.of(context).pop<Note?>(deleted);
+        Navigator.of(context).pop<EditorCloseResult?>(
+          deleted != null ? EditorDeletedResult(deleted) : null,
+        );
       }
     } catch (_) {
       // BUG-17: Restore editor interaction on delete failure and inform user.
@@ -328,6 +857,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _searchDocChangesSub?.cancel();
+    _searchController.removeListener(_onSearchStateChanged);
+    _searchController.dispose();
+    _searchFocusNode.removeListener(_onSearchFocusChanged);
+    _searchFocusNode.dispose();
+    _pageScrollController.removeListener(_onPageScrolled);
     _titleController.removeListener(_onTitleChanged);
     _quillController.removeListener(_onBodyChanged);
     _autoSaver?.dispose();
@@ -403,7 +938,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   Widget build(BuildContext context) {
     final strings = AppStrings.of(context);
     final theme = Theme.of(context);
-    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final mediaQuery = MediaQuery.of(context);
+    final keyboardInset = mediaQuery.viewInsets.bottom;
+
     if (keyboardInset != _lastKeyboardInset) {
       final growing = keyboardInset > _lastKeyboardInset;
       _lastKeyboardInset = keyboardInset;
@@ -419,15 +956,62 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           _handleBackNavigation();
         }
       },
-      child: Scaffold(
-        appBar: AppBar(
-          leading: IconButton(
-            tooltip: strings.backTooltip,
-            icon: const Icon(Icons.arrow_back_rounded),
-            onPressed: _isDeleting ? null : _handleBackNavigation,
-          ),
+      child: LayoutBuilder(
+        builder: (context, outerConstraints) {
+          final totalHeight = outerConstraints.maxHeight.isFinite
+              ? outerConstraints.maxHeight
+              : mediaQuery.size.height;
+          final availableTotalHeight =
+              totalHeight - mediaQuery.padding.vertical - keyboardInset;
+          final compactChrome = availableTotalHeight < 220;
+          final mergeSearchIntoAppBar =
+              !_isLoading && _searchController.isOpen && compactChrome;
+
+          return Scaffold(
+            appBar: mergeSearchIntoAppBar
+                ? AppBar(
+                    toolbarHeight: 42,
+                    automaticallyImplyLeading: false,
+                    titleSpacing: 0,
+                    title: EditorSearchBar(
+                      key: GlobalObjectKey(_searchController),
+                      controller: _searchController,
+                      focusNode: _searchFocusNode,
+                      compact: true,
+                    ),
+                  )
+                : AppBar(
+                    toolbarHeight: compactChrome ? 42 : null,
+                    titleSpacing: 0,
+                    leading: IconButton(
+                      tooltip: strings.backTooltip,
+                      icon: const Icon(Icons.arrow_back_rounded),
+                      onPressed: (_isDeleting || _isCreatingCopy)
+                          ? null
+                          : _handleBackNavigation,
+                    ),
           title: _buildStatusPill(context, strings),
           actions: [
+            if (!_isLoading)
+              IconButton(
+                key: const Key('editor_search_button'),
+                tooltip: strings.searchTooltip,
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  _searchController.isOpen
+                      ? Icons.search_off_rounded
+                      : Icons.search_rounded,
+                ),
+                onPressed: (_isDeleting || _isCreatingCopy)
+                    ? null
+                    : () {
+                        if (_searchController.isOpen) {
+                          _searchController.close();
+                        } else {
+                          _openSearchBar();
+                        }
+                      },
+              ),
             if (!_isLoading && _history != null)
               ListenableBuilder(
                 listenable: _history!,
@@ -438,15 +1022,23 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                     children: [
                       IconButton(
                         tooltip: strings.undo,
+                        visualDensity: VisualDensity.compact,
                         icon: const Icon(Icons.undo_rounded),
-                        onPressed: (!_isDeleting && history.canUndo)
+                        onPressed:
+                            (!_isDeleting &&
+                                !_hasUnreadableOfficialBody &&
+                                history.canUndo)
                             ? history.undo
                             : null,
                       ),
                       IconButton(
                         tooltip: strings.redo,
+                        visualDensity: VisualDensity.compact,
                         icon: const Icon(Icons.redo_rounded),
-                        onPressed: (!_isDeleting && history.canRedo)
+                        onPressed:
+                            (!_isDeleting &&
+                                !_hasUnreadableOfficialBody &&
+                                history.canRedo)
                             ? history.redo
                             : null,
                       ),
@@ -457,7 +1049,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             if (!_isLoading && widget.noteId != null)
               _isDeleting
                   ? const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 14),
+                      padding: EdgeInsets.symmetric(horizontal: 10),
                       child: SizedBox(
                         width: 20,
                         height: 20,
@@ -466,10 +1058,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                     )
                   : IconButton(
                       tooltip: strings.deleteNoteTooltip,
+                      visualDensity: VisualDensity.compact,
                       icon: const Icon(Icons.delete_outline_rounded),
-                      onPressed: _deleteCurrentNote,
+                      onPressed: _isCreatingCopy ? null : _deleteCurrentNote,
                     ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 4),
           ],
         ),
         body: _isLoading
@@ -477,6 +1070,57 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             : LayoutBuilder(
                 builder: (context, constraints) {
                   final isWide = constraints.maxWidth >= 680;
+                  final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+                  final titleFontSize =
+                      theme.textTheme.headlineSmall?.fontSize ?? 24.0;
+                  final layoutKey = (
+                    constraints.maxWidth,
+                    textScale,
+                    titleFontSize,
+                  );
+
+                  // BUG-26: Invalidate cached highlight geometry and re-check
+                  // active hit visibility when viewport width, TextScaler, or
+                  // typography changes.
+                  if (_lastHighlightLayoutKey != layoutKey) {
+                    _lastHighlightLayoutKey = layoutKey;
+                    if (_searchController.isOpen && _searchController.hasHits) {
+                      _invalidateHighlightCache();
+                      _cachedHitsVersion = _searchController.hitsVersion;
+                      _forceScrollCheckOnLayout = true;
+                      _scheduleRecomputeHighlights(scrollToActive: false);
+                    }
+                  }
+
+                  // BUG-33: Re-check active hit visibility when viewport height
+                  // changes (e.g. software keyboard opening over the active
+                  // match) without forcing scroll during user page drags.
+                  final prevHeight = _lastViewportHeight;
+                  if (prevHeight == null ||
+                      (constraints.maxHeight - prevHeight).abs() > 0.5) {
+                    final heightShrank =
+                        prevHeight != null &&
+                        constraints.maxHeight < prevHeight - 0.5;
+                    _lastViewportHeight = constraints.maxHeight;
+                    if (_searchController.isOpen && _searchController.hasHits) {
+                      if (heightShrank && !_bodyFocusNode.hasFocus) {
+                        _forceScrollCheckOnLayout = true;
+                      }
+                      _scheduleRecomputeHighlights(scrollToActive: false);
+                    }
+                  }
+
+                  // BUG-30: In tight vertical viewports (e.g. landscape with
+                  // keyboard open), collapse BottomFormatBar while searching so
+                  // EditorSearchBar and note content never overflow and at least
+                  // one line of text remains visible.
+                  final hideFormatBarForSearch =
+                      _searchController.isOpen &&
+                      (compactChrome ||
+                          constraints.maxHeight < 180 ||
+                          (_searchFocusNode.hasFocus &&
+                              constraints.maxHeight < 220));
+
                   final editorSheet = GestureDetector(
                     behavior: HitTestBehavior.translucent,
                     onTapUp: (details) =>
@@ -504,155 +1148,328 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        TextField(
-                          controller: _titleController,
-                          enabled: !_isDeleting,
-                          textInputAction: TextInputAction.next,
-                          maxLines: null,
-                          style: theme.textTheme.headlineSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -0.4,
-                            color: theme.colorScheme.onSurface,
-                          ),
-                          decoration: InputDecoration(
-                            hintText: strings.titleHint,
-                            hintStyle: TextStyle(
-                              color: theme.colorScheme.outline,
-                              fontWeight: FontWeight.w600,
+                        if (_hasUnreadableOfficialBody)
+                          Container(
+                            key: const Key('unreadable_note_banner'),
+                            margin: const EdgeInsets.only(bottom: 12),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
                             ),
-                            border: InputBorder.none,
-                            isCollapsed: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              vertical: 8,
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.errorContainer,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Wrap(
+                              spacing: 12,
+                              runSpacing: 8,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              alignment: WrapAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.lock_outline_rounded,
+                                      size: 18,
+                                      color: theme.colorScheme.onErrorContainer,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Flexible(
+                                      child: Text(
+                                        _conflictingDraft != null
+                                            ? strings
+                                                .unreadableNoteWithDraftBanner
+                                            : (_hasExtractablePlainText
+                                                ? strings.unreadableNoteBanner
+                                                : strings
+                                                    .unreadableNoteNoTextBanner),
+                                        style: theme.textTheme.bodySmall
+                                            ?.copyWith(
+                                              color: theme
+                                                  .colorScheme
+                                                  .onErrorContainer,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 4,
+                                  children: [
+                                    if (_conflictingDraft != null)
+                                      TextButton(
+                                        key: const Key(
+                                          'open_draft_as_copy_button',
+                                        ),
+                                        onPressed:
+                                            (!_isCreatingCopy && !_isDeleting)
+                                            ? _openConflictingDraftAsCopy
+                                            : null,
+                                        child: Text(
+                                          strings.openDraftAsCopyAction,
+                                        ),
+                                      ),
+                                    TextButton(
+                                      key: const Key(
+                                        'recover_unreadable_note_button',
+                                      ),
+                                      onPressed:
+                                          (_hasExtractablePlainText &&
+                                              !_isCreatingCopy &&
+                                              !_isDeleting)
+                                          ? _createPlainTextCopy
+                                          : null,
+                                      child: Text(
+                                        strings.recoverPlainTextAction,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
                             ),
                           ),
-                          onSubmitted: (_) {
-                            _bodyFocusNode.requestFocus();
-                          },
+                        Stack(
+                          children: [
+                            TextField(
+                              key: _titleFieldKey,
+                              controller: _titleController,
+                              enabled: !_isDeleting,
+                              readOnly: _hasUnreadableOfficialBody,
+                              textInputAction: TextInputAction.next,
+                              maxLines: null,
+                              style: theme.textTheme.headlineSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: -0.4,
+                                color: theme.colorScheme.onSurface,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: strings.titleHint,
+                                hintStyle: TextStyle(
+                                  color: theme.colorScheme.outline,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                                border: InputBorder.none,
+                                isCollapsed: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  vertical: 8,
+                                ),
+                              ),
+                              onSubmitted: (_) {
+                                _bodyFocusNode.requestFocus();
+                              },
+                            ),
+                            if (_cachedTitleHitRects.isNotEmpty)
+                              Positioned.fill(
+                                child: IgnorePointer(
+                                  child: CustomPaint(
+                                    key: const Key(
+                                      'title_search_highlight_layer',
+                                    ),
+                                    painter: SearchHighlightPainter(
+                                      hitRects: _cachedTitleHitRects,
+                                      activeHitIndex:
+                                          _searchController.currentIndex,
+                                      brightness: theme.brightness,
+                                      version: _highlightPaintVersion,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                         Divider(
                           height: 28,
                           color: theme.colorScheme.outlineVariant,
                         ),
-                        QuillEditor(
-                          controller: _quillController,
-                          focusNode: _bodyFocusNode,
-                          scrollController: _editorInternalScrollController,
-                          config: QuillEditorConfig(
-                            editorKey: _editorKey,
-                            scrollable: false,
-                            placeholder: strings.bodyHint,
-                            padding: const EdgeInsets.only(bottom: 160),
-                            customStyles: buildChalfEditorStyles(theme),
-                            onTapUp: (details, _) =>
-                                _handleTapToType(details.globalPosition),
-                            customShortcuts: const <ShortcutActivator, Intent>{
-                              SingleActivator(
-                                LogicalKeyboardKey.keyZ,
-                                control: true,
-                                shift: true,
-                              ): RedoTextIntent(SelectionChangedCause.keyboard),
-                              SingleActivator(
-                                LogicalKeyboardKey.keyZ,
-                                meta: true,
-                                shift: true,
-                              ): RedoTextIntent(SelectionChangedCause.keyboard),
-                              SingleActivator(
-                                LogicalKeyboardKey.keyB,
-                                control: true,
-                              ): _ToggleFormatIntent(Attribute.bold),
-                              SingleActivator(
-                                LogicalKeyboardKey.keyB,
-                                meta: true,
-                              ): _ToggleFormatIntent(Attribute.bold),
-                              SingleActivator(
-                                LogicalKeyboardKey.keyI,
-                                control: true,
-                              ): _ToggleFormatIntent(Attribute.italic),
-                              SingleActivator(
-                                LogicalKeyboardKey.keyI,
-                                meta: true,
-                              ): _ToggleFormatIntent(Attribute.italic),
-                              SingleActivator(
-                                LogicalKeyboardKey.keyU,
-                                control: true,
-                              ): _ToggleFormatIntent(Attribute.underline),
-                              SingleActivator(
-                                LogicalKeyboardKey.keyU,
-                                meta: true,
-                              ): _ToggleFormatIntent(Attribute.underline),
-                            },
-                            customActions: <Type, Action<Intent>>{
-                              UndoTextIntent: CallbackAction<UndoTextIntent>(
-                                onInvoke: (_) {
-                                  _history?.undo();
-                                  return null;
+                        Stack(
+                          children: [
+                            QuillEditor(
+                              controller: _quillController,
+                              focusNode: _bodyFocusNode,
+                              scrollController: _editorInternalScrollController,
+                              config: QuillEditorConfig(
+                                editorKey: _editorKey,
+                                scrollable: false,
+                                placeholder: strings.bodyHint,
+                                padding: const EdgeInsets.only(bottom: 160),
+                                customStyles: buildChalfEditorStyles(theme),
+                                onTapUp: (details, _) =>
+                                    _handleTapToType(details.globalPosition),
+                                customShortcuts: const <ShortcutActivator, Intent>{
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyF,
+                                    control: true,
+                                  ): _OpenSearchIntent(),
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyF,
+                                    meta: true,
+                                  ): _OpenSearchIntent(),
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyZ,
+                                    control: true,
+                                    shift: true,
+                                  ): RedoTextIntent(SelectionChangedCause.keyboard),
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyZ,
+                                    meta: true,
+                                    shift: true,
+                                  ): RedoTextIntent(SelectionChangedCause.keyboard),
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyB,
+                                    control: true,
+                                  ): _ToggleFormatIntent(Attribute.bold),
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyB,
+                                    meta: true,
+                                  ): _ToggleFormatIntent(Attribute.bold),
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyI,
+                                    control: true,
+                                  ): _ToggleFormatIntent(Attribute.italic),
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyI,
+                                    meta: true,
+                                  ): _ToggleFormatIntent(Attribute.italic),
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyU,
+                                    control: true,
+                                  ): _ToggleFormatIntent(Attribute.underline),
+                                  SingleActivator(
+                                    LogicalKeyboardKey.keyU,
+                                    meta: true,
+                                  ): _ToggleFormatIntent(Attribute.underline),
                                 },
-                              ),
-                              RedoTextIntent: CallbackAction<RedoTextIntent>(
-                                onInvoke: (_) {
-                                  _history?.redo();
-                                  return null;
-                                },
-                              ),
-                              _ToggleFormatIntent:
-                                  CallbackAction<_ToggleFormatIntent>(
-                                    onInvoke: (intent) {
-                                      final rich = _richTextController;
-                                      if (rich == null) return null;
-                                      if (intent.attribute == Attribute.bold) {
-                                        rich.toggleBold();
-                                      } else if (intent.attribute ==
-                                          Attribute.italic) {
-                                        rich.toggleItalic();
-                                      } else if (intent.attribute ==
-                                          Attribute.underline) {
-                                        rich.toggleUnderline();
-                                      } else if (intent.attribute ==
-                                          Attribute.strikeThrough) {
-                                        rich.toggleStrikeThrough();
-                                      }
+                                customActions: <Type, Action<Intent>>{
+                                  _OpenSearchIntent:
+                                      CallbackAction<_OpenSearchIntent>(
+                                        onInvoke: (_) {
+                                          _openSearchBar();
+                                          return null;
+                                        },
+                                      ),
+                                  UndoTextIntent: CallbackAction<UndoTextIntent>(
+                                    onInvoke: (_) {
+                                      _history?.undo();
                                       return null;
                                     },
                                   ),
-                            },
-                          ),
+                                  RedoTextIntent: CallbackAction<RedoTextIntent>(
+                                    onInvoke: (_) {
+                                      _history?.redo();
+                                      return null;
+                                    },
+                                  ),
+                                  _ToggleFormatIntent:
+                                      CallbackAction<_ToggleFormatIntent>(
+                                        onInvoke: (intent) {
+                                          final rich = _richTextController;
+                                          if (rich == null) return null;
+                                          if (intent.attribute == Attribute.bold) {
+                                            rich.toggleBold();
+                                          } else if (intent.attribute ==
+                                              Attribute.italic) {
+                                            rich.toggleItalic();
+                                          } else if (intent.attribute ==
+                                              Attribute.underline) {
+                                            rich.toggleUnderline();
+                                          } else if (intent.attribute ==
+                                              Attribute.strikeThrough) {
+                                            rich.toggleStrikeThrough();
+                                          }
+                                          return null;
+                                        },
+                                      ),
+                                },
+                              ),
+                            ),
+                            if (_cachedBodyHitRects.isNotEmpty)
+                              Positioned.fill(
+                                child: IgnorePointer(
+                                  child: CustomPaint(
+                                    key: const Key(
+                                      'body_search_highlight_layer',
+                                    ),
+                                    painter: SearchHighlightPainter(
+                                      hitRects: _cachedBodyHitRects,
+                                      activeHitIndex:
+                                          _searchController.currentIndex,
+                                      brightness: theme.brightness,
+                                      version: _highlightPaintVersion,
+                                      visibleLocalYRange:
+                                          _visibleBodyLocalYRange,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       ],
                     ),
                   ),
                 );
 
-                  return AbsorbPointer(
-                    absorbing: _isDeleting,
-                    child: Column(
-                      children: [
-                        Expanded(
-                          key: _viewportKey,
-                          child: SingleChildScrollView(
-                            controller: _pageScrollController,
-                            padding: isWide
-                                ? const EdgeInsets.symmetric(
-                                    horizontal: 24,
-                                    vertical: 16,
-                                  )
-                                : EdgeInsets.zero,
-                            child: Align(
-                              alignment: Alignment.topCenter,
-                              child: editorSheet,
-                            ),
-                          ),
+                  return Shortcuts(
+                    shortcuts: const <ShortcutActivator, Intent>{
+                      SingleActivator(LogicalKeyboardKey.keyF, control: true):
+                          _OpenSearchIntent(),
+                      SingleActivator(LogicalKeyboardKey.keyF, meta: true):
+                          _OpenSearchIntent(),
+                    },
+                    child: Actions(
+                      actions: <Type, Action<Intent>>{
+                        _OpenSearchIntent: CallbackAction<_OpenSearchIntent>(
+                          onInvoke: (_) {
+                            _openSearchBar();
+                            return null;
+                          },
                         ),
-                        if (_richTextController != null)
-                          BottomFormatBar(
-                            key: _formatBarKey,
-                            controller: _richTextController!,
-                          ),
-                      ],
+                      },
+                      child: AbsorbPointer(
+                        absorbing: _isDeleting,
+                        child: Column(
+                          children: [
+                            if (_searchController.isOpen &&
+                                !mergeSearchIntoAppBar)
+                              EditorSearchBar(
+                                key: GlobalObjectKey(_searchController),
+                                controller: _searchController,
+                                focusNode: _searchFocusNode,
+                              ),
+                            Expanded(
+                              key: _viewportKey,
+                              child: SingleChildScrollView(
+                                controller: _pageScrollController,
+                                padding: isWide
+                                    ? const EdgeInsets.symmetric(
+                                        horizontal: 24,
+                                        vertical: 16,
+                                      )
+                                    : EdgeInsets.zero,
+                                child: Align(
+                                  alignment: Alignment.topCenter,
+                                  child: editorSheet,
+                                ),
+                              ),
+                            ),
+                            if (_richTextController != null &&
+                                !hideFormatBarForSearch &&
+                                !_hasUnreadableOfficialBody)
+                              BottomFormatBar(
+                                key: _formatBarKey,
+                                controller: _richTextController!,
+                              ),
+                          ],
+                        ),
+                      ),
                     ),
                   );
                 },
               ),
+          );
+        },
       ),
     );
   }

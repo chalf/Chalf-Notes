@@ -11,6 +11,25 @@ class AppStrings {
   }
 
   String get appTitle => 'Chalf Notes';
+  String get searchTooltip => isVietnamese ? 'Tìm kiếm' : 'Search';
+  String get searchNotesHint =>
+      isVietnamese ? 'Tìm trong ghi chú...' : 'Search notes...';
+  String get searchInNoteHint =>
+      isVietnamese ? 'Tìm trong ghi chú này...' : 'Find in note...';
+  String get searchClearTooltip => isVietnamese ? 'Xóa từ khóa' : 'Clear';
+  String get searchCloseTooltip =>
+      isVietnamese ? 'Đóng tìm kiếm' : 'Close search';
+  String get searchPreviousTooltip =>
+      isVietnamese ? 'Kết quả trước' : 'Previous match';
+  String get searchNextTooltip =>
+      isVietnamese ? 'Kết quả tiếp theo' : 'Next match';
+  String get searchNoResultsTitle =>
+      isVietnamese ? 'Không tìm thấy ghi chú nào' : 'No matching notes';
+  String searchNoResultsSubtitle(String query) => isVietnamese
+      ? 'Không có ghi chú nào khớp cụm từ "$query".'
+      : 'No notes match the phrase "$query".';
+  String get clearSearchAction =>
+      isVietnamese ? 'Xóa tìm kiếm' : 'Clear search';
   String get sortTooltip => isVietnamese ? 'Sắp xếp' : 'Sort';
   String get settingsTooltip => isVietnamese ? 'Cài đặt' : 'Settings';
   String get sortUpdatedDesc =>
@@ -42,6 +61,22 @@ class AppStrings {
   String get deleteFailed => isVietnamese
       ? 'Không thể xóa ghi chú. Vui lòng thử lại.'
       : 'Failed to delete note. Please try again.';
+  String get saveFailed => isVietnamese
+      ? 'Không thể lưu ghi chú. Nội dung chưa lưu vẫn được giữ lại.'
+      : 'Could not save note. Unsaved changes remain in the editor.';
+  String get unreadableNoteBanner => isVietnamese
+      ? 'Ghi chú chứa định dạng không hỗ trợ. Đang mở ở chế độ chỉ đọc để bảo vệ dữ liệu gốc.'
+      : 'This note contains unsupported formatting. Opened in read-only mode to protect original data.';
+  String get unreadableNoteWithDraftBanner => isVietnamese
+      ? 'Ghi chú gốc chứa định dạng không hỗ trợ và có thêm một bản nháp. Đang mở chỉ đọc để tránh ghi đè dữ liệu gốc.'
+      : 'The original note contains unsupported formatting and also has a saved draft. Opened in read-only mode to avoid overwriting original data.';
+  String get unreadableNoteNoTextBanner => isVietnamese
+      ? 'Không thể trích xuất văn bản từ ghi chú này. Dữ liệu gốc được giữ nguyên ở chế độ chỉ đọc.'
+      : 'No text could be extracted from this note. Original data is preserved in read-only mode.';
+  String get recoverPlainTextAction =>
+      isVietnamese ? 'Tạo bản sao văn bản thuần' : 'Create plain-text copy';
+  String get openDraftAsCopyAction =>
+      isVietnamese ? 'Mở nháp thành bản sao' : 'Open draft as copy';
   String get undo => isVietnamese ? 'Hoàn tác' : 'Undo';
   String loadError(Object err) => isVietnamese
       ? 'Không thể tải danh sách ghi chú: $err'

@@ -23,7 +23,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  group('P2 — RichTextController (Samsung Notes formatting semantics)', () {
+  group('P2 — RichTextController (Rich text formatting)', () {
     late QuillController quill;
     late UnifiedHistory history;
     late RichTextController rich;

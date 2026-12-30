@@ -6,11 +6,22 @@ import '../../domain/note.dart';
 
 enum SaveStatus { idle, dirty, draftSaved, saved }
 
+/// Detailed outcome of [EditorAutoSaver.saveOfficialWithOutcome] so callers
+/// can distinguish a clean/no-op or empty-discard exit from a real persistence
+/// failure and keep the editor open on failure (BUG-41).
+enum OfficialSaveOutcome {
+  saved,
+  noChanges,
+  discardedEmpty,
+  blocked,
+  failed,
+}
+
 enum _DeleteState { none, deleting, deleted }
 
 typedef NoteSnapshotBuilder = Note Function(DateTime now);
 
-/// Manages the two-tier save lifecycle modeled after Samsung Notes:
+/// Manages draft and official saves.
 /// - 10 seconds after the last edit: writes a versioned draft (`draft_json`).
 /// - On leaving the editor or `AppLifecycleState.paused`: performs an official
 ///   save and clears `draft_json`.
@@ -94,10 +105,15 @@ class EditorAutoSaver {
         pageWidth: snapshot.pageWidth,
         savedAt: now,
       );
-      final saved = await repository.saveDraft(
-        baseNote: snapshot,
-        draft: draft,
-      );
+      final bool saved;
+      try {
+        saved = await repository.saveDraft(
+          baseNote: snapshot,
+          draft: draft,
+        );
+      } catch (_) {
+        return false;
+      }
       if (saved) {
         _hasPendingDraft = true;
         if (!_isDisposed && revision == _revision) {
@@ -114,14 +130,21 @@ class EditorAutoSaver {
   }
 
   Future<bool> saveOfficial() async {
+    return await saveOfficialWithOutcome() == OfficialSaveOutcome.saved;
+  }
+
+  Future<OfficialSaveOutcome> saveOfficialWithOutcome() async {
     _draftTimer?.cancel();
     _draftTimer = null;
 
     while (_inFlight != null) {
       await _inFlight;
     }
-    if (_blocksSaves || (!_isDirty && !_hasPendingDraft)) {
-      return false;
+    if (_blocksSaves) {
+      return OfficialSaveOutcome.blocked;
+    }
+    if (!_isDirty && !_hasPendingDraft) {
+      return OfficialSaveOutcome.noChanges;
     }
     final completer = Completer<void>();
     _inFlight = completer.future;
@@ -132,9 +155,23 @@ class EditorAutoSaver {
       // The first draft may already have created a row for this session.
       final discard = _isNewNote && snapshot.isContentEmpty;
       if (discard) {
-        if (_hasPendingDraft) await repository.deleteNote(snapshot.id);
+        if (_hasPendingDraft) {
+          try {
+            await repository.deleteNote(snapshot.id);
+          } catch (_) {
+            return OfficialSaveOutcome.failed;
+          }
+        }
       } else {
-        if (!await repository.saveNote(snapshot)) return false;
+        bool persisted;
+        try {
+          persisted = await repository.saveNote(snapshot);
+        } catch (_) {
+          persisted = false;
+        }
+        if (!persisted) {
+          return OfficialSaveOutcome.failed;
+        }
         _isNewNote = false;
       }
       _hasPendingDraft = false;
@@ -145,7 +182,9 @@ class EditorAutoSaver {
           _setStatus(discard ? SaveStatus.idle : SaveStatus.saved);
         }
       }
-      return !discard;
+      return discard
+          ? OfficialSaveOutcome.discardedEmpty
+          : OfficialSaveOutcome.saved;
     } finally {
       completer.complete();
       if (_inFlight == completer.future) {

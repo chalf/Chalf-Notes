@@ -1,6 +1,10 @@
 import 'package:drift/drift.dart';
 import 'package:drift_flutter/drift_flutter.dart';
 
+import '../../domain/note.dart';
+import '../../domain/search_fold.dart';
+import '../note_json_codec.dart';
+
 part 'app_database.g.dart';
 
 @DataClassName('NoteRow')
@@ -27,8 +31,76 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase([QueryExecutor? executor])
     : super(executor ?? _openConnection());
 
+  /// Stores `(rawDraftJson, officialBodyDeltaJson, useDraftForDisplay)`
+  /// outcomes computed during `beforeOpen` so [NoteRepository] can reuse them
+  /// in O(1) without re-decoding drafts on cold start (BUG-45, PERF-7).
+  final Map<String, (String, String, bool)> initialValidatedDrafts =
+      <String, (String, String, bool)>{};
+
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 3;
+
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+    onCreate: (m) => m.createAll(),
+    onUpgrade: (m, from, to) async {
+      if (from < 3) {
+        // BUG-28 & BUG-35: Rebuild plain_folded using full UAX #29 + NFC
+        // SearchFold for pre-P4 (v1) and early-P4 (v2) notes while preserving
+        // updated_at, created_at, and draft_json.
+        await _rebuildSearchIndexes(onlyWithDraft: false);
+      }
+    },
+    beforeOpen: (details) async {
+      // BUG-36: Repair plain_folded for any row carrying a corrupted draft_json
+      // (typically 0 rows in normal operation) so official content stays indexed.
+      await _rebuildSearchIndexes(onlyWithDraft: true);
+    },
+  );
+
+  Future<void> _rebuildSearchIndexes({required bool onlyWithDraft}) async {
+    final query = select(notes);
+    if (onlyWithDraft) {
+      query.where((t) => t.draftJson.isNotNull());
+    }
+    final rows = await query.get();
+    if (rows.isEmpty) return;
+
+    await batch((b) {
+      for (final row in rows) {
+        final rawDraft = row.draftJson;
+        final officialReadable =
+            NoteJsonCodec.tryParseDeltaJson(row.bodyDeltaJson) != null;
+        final draft = NoteJsonCodec.tryDecodeDraft(rawDraft);
+        final useDraft = officialReadable && draft != null;
+        if (rawDraft != null) {
+          initialValidatedDrafts[row.id] = (
+            rawDraft,
+            row.bodyDeltaJson,
+            useDraft,
+          );
+        }
+        if (onlyWithDraft && useDraft) {
+          continue;
+        }
+        final effectiveTitle = useDraft ? draft.title : row.title;
+        final effectiveBody = useDraft
+            ? Note.extractPlainTextFromDeltaJson(draft.bodyDeltaJson)
+            : Note.extractPlainTextFromDeltaJson(row.bodyDeltaJson);
+        final rebuilt = SearchFold.foldForIndex(
+          effectiveTitle,
+          effectiveBody,
+        );
+        if (rebuilt != row.plainFolded) {
+          b.update(
+            notes,
+            NotesCompanion(plainFolded: Value(rebuilt)),
+            where: (t) => t.id.equals(row.id),
+          );
+        }
+      }
+    });
+  }
 
   static QueryExecutor _openConnection() {
     return driftDatabase(name: 'chalf_notes');

@@ -26,9 +26,8 @@ class TapToTypeResult {
   final String reason;
 }
 
-/// Implements Samsung Notes' tap-to-type behavior (see `KE_HOACH_FLUTTER.md` §P3
-/// and `BAO_CAO_GIAI_QUYET_DIEM_CHUA_RO.md` §1):
-/// - Reads the bottom of the last line from `RenderEditor.getLocalRectForCaret`.
+/// Handles taps in the blank space below the document.
+/// - Measures the last line, ignoring extra lines in a wrapped placeholder.
 /// - If `tapY <= lastBottom`, does nothing (normal editor tap handling).
 /// - Otherwise inserts `n = floor((tapY - lastBottom) / lineHeight) + 1` real
 ///   `\n` characters at the end of the document in a **single atomic Delta**

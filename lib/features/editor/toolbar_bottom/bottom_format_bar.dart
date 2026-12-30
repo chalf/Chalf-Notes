@@ -11,7 +11,7 @@ part 'color_popup.dart';
 
 enum _Picker { text, highlight, preset, size, alignment }
 
-/// Bottom rich-text formatting toolbar modeled on Samsung Notes (`rt_toolbar_*`).
+/// Bottom toolbar for rich-text formatting.
 ///
 /// Sits immediately above the software keyboard when visible (via Scaffold's
 /// `resizeToAvoidBottomInset`) and at the bottom safe area when hidden.
@@ -236,8 +236,8 @@ class BottomFormatBarState extends State<BottomFormatBar> {
                           ),
                           (_) => _SizeList(
                             sizes: isTablet
-                                ? SamsungFontSizes.tablet
-                                : SamsungFontSizes.phone,
+                                ? EditorFontSizes.tablet
+                                : EditorFontSizes.phone,
                             selected: s.fontSize,
                             select: (size) {
                               closePopup();
@@ -423,7 +423,7 @@ class _SizeListState extends State<_SizeList> {
         math.max(
           0,
           widget.sizes.indexWhere(
-                (size) => size >= (widget.selected ?? SamsungFontSizes.defaultSize),
+                (size) => size >= (widget.selected ?? EditorFontSizes.defaultSize),
               ) -
               1,
         ) *

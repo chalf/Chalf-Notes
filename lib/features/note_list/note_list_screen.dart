@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -10,231 +11,357 @@ import '../../data/providers.dart';
 import '../../domain/note.dart';
 import '../editor/editor_screen.dart';
 
-class NoteListScreen extends ConsumerWidget {
+class NoteListScreen extends ConsumerStatefulWidget {
   const NoteListScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<NoteListScreen> createState() => _NoteListScreenState();
+}
+
+class _NoteListScreenState extends ConsumerState<NoteListScreen> {
+  final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
+  Timer? _searchDebounce;
+  bool _isSearching = false;
+
+  @override
+  void dispose() {
+    _searchDebounce?.cancel();
+    _searchController.dispose();
+    _searchFocusNode.dispose();
+    super.dispose();
+  }
+
+  void _openSearch() {
+    if (_isSearching) return;
+    setState(() => _isSearching = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _searchFocusNode.requestFocus();
+    });
+  }
+
+  void _closeSearch() {
+    _searchDebounce?.cancel();
+    _searchController.clear();
+    ref.read(noteSearchQueryProvider.notifier).clear();
+    if (_isSearching) {
+      setState(() => _isSearching = false);
+    }
+  }
+
+  void _clearSearchQuery() {
+    _searchDebounce?.cancel();
+    _searchController.clear();
+    ref.read(noteSearchQueryProvider.notifier).clear();
+    setState(() {});
+    _searchFocusNode.requestFocus();
+  }
+
+  void _onSearchChanged(String value) {
+    setState(() {});
+    _searchDebounce?.cancel();
+    if (value.trim().isEmpty) {
+      ref.read(noteSearchQueryProvider.notifier).clear();
+      return;
+    }
+    _searchDebounce = Timer(const Duration(milliseconds: 150), () {
+      if (!mounted) return;
+      ref.read(noteSearchQueryProvider.notifier).setQuery(value);
+    });
+  }
+
+  void _onSearchSubmitted(String value) {
+    _searchDebounce?.cancel();
+    ref.read(noteSearchQueryProvider.notifier).setQuery(value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final strings = AppStrings.of(context);
     final notesAsync = ref.watch(notesListProvider);
     final sortOrder = ref.watch(noteSortOrderProvider);
+    final activeQuery = ref.watch(noteSearchQueryProvider);
     final theme = Theme.of(context);
     final count = notesAsync.asData?.value.length;
 
-    return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final width = constraints.maxWidth;
-            final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-            final isTablet = width >= 640;
-            final crossAxisCount = width >= 1024 ? 3 : (isTablet ? 2 : 1);
-            final horizontalPad = isTablet ? 24.0 : 16.0;
-            final appBarHeight = math.max(
-              68.0,
-              MediaQuery.textScalerOf(context).scale(40) + 28,
-            );
-            final gridCardExtent =
-                168.0 + (textScale - 1.0).clamp(0.0, 2.0) * 116.0;
+    return PopScope(
+      canPop: !_isSearching,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _isSearching) {
+          _closeSearch();
+        }
+      },
+      child: Scaffold(
+        body: SafeArea(
+          bottom: false,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final width = constraints.maxWidth;
+              final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+              final isTablet = width >= 640;
+              final crossAxisCount = width >= 1024 ? 3 : (isTablet ? 2 : 1);
+              final horizontalPad = isTablet ? 24.0 : 16.0;
+              final appBarHeight = math.max(
+                68.0,
+                MediaQuery.textScalerOf(context).scale(40) + 28,
+              );
+              final gridCardExtent =
+                  168.0 + (textScale - 1.0).clamp(0.0, 2.0) * 116.0;
 
-            return CustomScrollView(
-              slivers: [
-                SliverAppBar(
-                  pinned: true,
-                  toolbarHeight: appBarHeight,
-                  titleSpacing: horizontalPad,
-                  title: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        strings.appTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (count != null && count > 0)
-                        Text(
-                          strings.noteCount(count),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                            fontWeight: FontWeight.w500,
+              return CustomScrollView(
+                slivers: [
+                  SliverAppBar(
+                    pinned: true,
+                    toolbarHeight: appBarHeight,
+                    titleSpacing: _isSearching ? 4 : horizontalPad,
+                    leading: _isSearching
+                        ? IconButton(
+                            tooltip: strings.searchCloseTooltip,
+                            icon: const Icon(Icons.arrow_back_rounded),
+                            onPressed: _closeSearch,
+                          )
+                        : null,
+                    title: _isSearching
+                        ? TextField(
+                            key: const Key('note_list_search_field'),
+                            controller: _searchController,
+                            focusNode: _searchFocusNode,
+                            textInputAction: TextInputAction.search,
+                            maxLines: 1,
+                            onChanged: _onSearchChanged,
+                            onSubmitted: _onSearchSubmitted,
+                            decoration: InputDecoration(
+                              hintText: strings.searchNotesHint,
+                              border: InputBorder.none,
+                              isDense: true,
+                            ),
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                strings.appTitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              if (count != null && count > 0)
+                                Text(
+                                  strings.noteCount(count),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                            ],
                           ),
-                        ),
-                    ],
+                    actions: _isSearching
+                        ? [
+                            if (_searchController.text.isNotEmpty)
+                              IconButton(
+                                tooltip: strings.searchClearTooltip,
+                                icon: const Icon(Icons.close_rounded),
+                                onPressed: _clearSearchQuery,
+                              ),
+                            const SizedBox(width: 8),
+                          ]
+                        : [
+                            IconButton(
+                              key: const Key('note_list_search_button'),
+                              tooltip: strings.searchTooltip,
+                              icon: const Icon(Icons.search_rounded),
+                              onPressed: _openSearch,
+                            ),
+                            PopupMenuButton<NoteSortOrder>(
+                              tooltip: strings.sortTooltip,
+                              icon: const Icon(Icons.swap_vert_rounded),
+                              initialValue: sortOrder,
+                              onSelected: (order) {
+                                ref
+                                    .read(noteSortOrderProvider.notifier)
+                                    .setSortOrder(order);
+                              },
+                              itemBuilder: (context) => [
+                                _sortItem(
+                                  context,
+                                  NoteSortOrder.updatedDesc,
+                                  strings.sortUpdatedDesc,
+                                  sortOrder,
+                                ),
+                                _sortItem(
+                                  context,
+                                  NoteSortOrder.updatedAsc,
+                                  strings.sortUpdatedAsc,
+                                  sortOrder,
+                                ),
+                                _sortItem(
+                                  context,
+                                  NoteSortOrder.createdDesc,
+                                  strings.sortCreatedDesc,
+                                  sortOrder,
+                                ),
+                                _sortItem(
+                                  context,
+                                  NoteSortOrder.titleAsc,
+                                  strings.sortTitleAsc,
+                                  sortOrder,
+                                ),
+                              ],
+                            ),
+                            IconButton(
+                              tooltip: strings.settingsTooltip,
+                              icon: const Icon(Icons.tune_rounded),
+                              onPressed: () => _showSettingsSheet(context),
+                            ),
+                            SizedBox(width: math.max(0.0, horizontalPad - 8)),
+                          ],
                   ),
-                  actions: [
-                    PopupMenuButton<NoteSortOrder>(
-                      tooltip: strings.sortTooltip,
-                      icon: const Icon(Icons.swap_vert_rounded),
-                      initialValue: sortOrder,
-                      onSelected: (order) {
-                        ref
-                            .read(noteSortOrderProvider.notifier)
-                            .setSortOrder(order);
-                      },
-                      itemBuilder: (context) => [
-                        _sortItem(
-                          context,
-                          NoteSortOrder.updatedDesc,
-                          strings.sortUpdatedDesc,
-                          sortOrder,
-                        ),
-                        _sortItem(
-                          context,
-                          NoteSortOrder.updatedAsc,
-                          strings.sortUpdatedAsc,
-                          sortOrder,
-                        ),
-                        _sortItem(
-                          context,
-                          NoteSortOrder.createdDesc,
-                          strings.sortCreatedDesc,
-                          sortOrder,
-                        ),
-                        _sortItem(
-                          context,
-                          NoteSortOrder.titleAsc,
-                          strings.sortTitleAsc,
-                          sortOrder,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(width: 8),
-                    IconButton(
-                      tooltip: strings.settingsTooltip,
-                      icon: const Icon(Icons.tune_rounded),
-                      onPressed: () => _showSettingsSheet(context),
-                    ),
-                    SizedBox(width: horizontalPad - 8),
-                  ],
-                ),
-                ...notesAsync.when(
-                  loading: () => const [
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: Center(child: CircularProgressIndicator()),
-                    ),
-                  ],
-                  error: (err, _) => [
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Text(strings.loadError(err)),
-                        ),
+                  ...notesAsync.when(
+                    loading: () => const [
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: Center(child: CircularProgressIndicator()),
                       ),
-                    ),
-                  ],
-                  data: (notes) {
-                    if (notes.isEmpty) {
-                      return [
-                        SliverFillRemaining(
-                          hasScrollBody: false,
-                          child: _EmptyNotesView(
-                            strings: strings,
-                            onCreate: () => _openEditor(context, ref, strings),
+                    ],
+                    error: (err, _) => [
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(strings.loadError(err)),
                           ),
                         ),
-                      ];
-                    }
+                      ),
+                    ],
+                    data: (notes) {
+                      if (notes.isEmpty) {
+                        if (activeQuery.trim().isNotEmpty) {
+                          return [
+                            SliverFillRemaining(
+                              hasScrollBody: false,
+                              child: _EmptySearchView(
+                                strings: strings,
+                                query: activeQuery.trim(),
+                                onClear: _clearSearchQuery,
+                              ),
+                            ),
+                          ];
+                        }
+                        return [
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: _EmptyNotesView(
+                              strings: strings,
+                              onCreate: () =>
+                                  _openEditor(context, ref, strings),
+                            ),
+                          ),
+                        ];
+                      }
 
-                    if (crossAxisCount == 1) {
+                      final openQuery = activeQuery.trim().isNotEmpty
+                          ? activeQuery.trim()
+                          : null;
+
+                      if (crossAxisCount == 1) {
+                        return [
+                          SliverPadding(
+                            padding: EdgeInsets.fromLTRB(
+                              horizontalPad,
+                              8,
+                              horizontalPad,
+                              104,
+                            ),
+                            sliver: SliverList.separated(
+                              itemCount: notes.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 12),
+                              itemBuilder: (context, index) {
+                                final note = notes[index];
+                                return _NoteListCard(
+                                  note: note,
+                                  strings: strings,
+                                  isGrid: false,
+                                  onTap: () => _openEditor(
+                                    context,
+                                    ref,
+                                    strings,
+                                    noteId: note.id,
+                                    initialSearchQuery: openQuery,
+                                  ),
+                                  onDelete: () => _deleteNoteWithUndo(
+                                    context,
+                                    ref,
+                                    note,
+                                    strings,
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ];
+                      }
+
                       return [
                         SliverPadding(
                           padding: EdgeInsets.fromLTRB(
                             horizontalPad,
-                            8,
+                            12,
                             horizontalPad,
                             104,
                           ),
-                          sliver: SliverList.separated(
-                            itemCount: notes.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 12),
-                            itemBuilder: (context, index) {
-                              final note = notes[index];
-                              return _NoteListCard(
-                                note: note,
-                                strings: strings,
-                                isGrid: false,
-                                onTap: () => _openEditor(
-                                  context,
-                                  ref,
-                                  strings,
-                                  noteId: note.id,
+                          sliver: SliverGrid(
+                            gridDelegate:
+                                SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: crossAxisCount,
+                                  mainAxisSpacing: 16,
+                                  crossAxisSpacing: 16,
+                                  mainAxisExtent: gridCardExtent,
                                 ),
-                                onDelete: () => _deleteNoteWithUndo(
-                                  context,
-                                  ref,
-                                  note,
-                                  strings,
-                                ),
-                              );
-                            },
+                            delegate: SliverChildBuilderDelegate(
+                              (context, index) {
+                                final note = notes[index];
+                                return _NoteListCard(
+                                  note: note,
+                                  strings: strings,
+                                  isGrid: true,
+                                  onTap: () => _openEditor(
+                                    context,
+                                    ref,
+                                    strings,
+                                    noteId: note.id,
+                                    initialSearchQuery: openQuery,
+                                  ),
+                                  onDelete: () => _deleteNoteWithUndo(
+                                    context,
+                                    ref,
+                                    note,
+                                    strings,
+                                  ),
+                                );
+                              },
+                              childCount: notes.length,
+                            ),
                           ),
                         ),
                       ];
-                    }
-
-                    return [
-                      SliverPadding(
-                        padding: EdgeInsets.fromLTRB(
-                          horizontalPad,
-                          12,
-                          horizontalPad,
-                          104,
-                        ),
-                        sliver: SliverGrid(
-                          gridDelegate:
-                              SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: crossAxisCount,
-                                mainAxisSpacing: 16,
-                                crossAxisSpacing: 16,
-                                mainAxisExtent: gridCardExtent,
-                              ),
-                          delegate: SliverChildBuilderDelegate(
-                            (context, index) {
-                              final note = notes[index];
-                              return _NoteListCard(
-                                note: note,
-                                strings: strings,
-                                isGrid: true,
-                                onTap: () => _openEditor(
-                                  context,
-                                  ref,
-                                  strings,
-                                  noteId: note.id,
-                                ),
-                                onDelete: () => _deleteNoteWithUndo(
-                                  context,
-                                  ref,
-                                  note,
-                                  strings,
-                                ),
-                              );
-                            },
-                            childCount: notes.length,
-                          ),
-                        ),
-                      ),
-                    ];
-                  },
-                ),
-              ],
-            );
-          },
+                    },
+                  ),
+                ],
+              );
+            },
+          ),
         ),
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _openEditor(context, ref, strings),
-        icon: const Icon(Icons.edit_outlined),
-        label: Text(
-          strings.newNote,
-          style: const TextStyle(fontWeight: FontWeight.w600),
+        floatingActionButton: FloatingActionButton.extended(
+          onPressed: () => _openEditor(context, ref, strings),
+          icon: const Icon(Icons.edit_outlined),
+          label: Text(
+            strings.newNote,
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
         ),
       ),
     );
@@ -288,28 +415,46 @@ class NoteListScreen extends ConsumerWidget {
     WidgetRef ref,
     AppStrings strings, {
     String? noteId,
+    String? initialSearchQuery,
   }) async {
-    final deleted = await Navigator.of(context).push<Note?>(
-      MaterialPageRoute<Note?>(
-        builder: (_) => EditorScreen(noteId: noteId),
-      ),
-    );
-    if (deleted != null && context.mounted) {
-      final repo = ref.read(noteRepositoryProvider);
-      final title = _localizedTitle(deleted, strings);
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            content: Text(strings.deletedNoteMessage(title)),
-            action: SnackBarAction(
-              label: strings.undo,
-              onPressed: () {
-                repo.restoreNote(deleted);
-              },
-            ),
+    String? targetNoteId = noteId;
+    String? targetSearchQuery = initialSearchQuery;
+    while (context.mounted) {
+      final result = await Navigator.of(context).push<EditorCloseResult?>(
+        MaterialPageRoute<EditorCloseResult?>(
+          builder: (_) => EditorScreen(
+            noteId: targetNoteId,
+            initialSearchQuery: targetSearchQuery,
           ),
-        );
+        ),
+      );
+      if (!context.mounted) return;
+      if (result is EditorOpenCopyResult) {
+        // BUG-44: Re-enter the same navigation loop for the newly created copy
+        // so deleting the copy returns EditorDeletedResult with Undo SnackBar.
+        targetNoteId = result.noteId;
+        targetSearchQuery = null;
+        continue;
+      }
+      if (result is EditorDeletedResult) {
+        final deleted = result.deletedNote;
+        final repo = ref.read(noteRepositoryProvider);
+        final title = _localizedTitle(deleted, strings);
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(strings.deletedNoteMessage(title)),
+              action: SnackBarAction(
+                label: strings.undo,
+                onPressed: () {
+                  repo.restoreNote(deleted);
+                },
+              ),
+            ),
+          );
+      }
+      return;
     }
   }
 
@@ -336,6 +481,68 @@ class NoteListScreen extends ConsumerWidget {
           ),
         ),
       );
+  }
+}
+
+class _EmptySearchView extends StatelessWidget {
+  const _EmptySearchView({
+    required this.strings,
+    required this.query,
+    required this.onClear,
+  });
+
+  final AppStrings strings;
+  final String query;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 48),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 72,
+              height: 72,
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Icon(
+                Icons.search_off_rounded,
+                size: 36,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 20),
+            Text(
+              strings.searchNoResultsTitle,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              strings.searchNoResultsSubtitle(query),
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 16),
+            OutlinedButton.icon(
+              onPressed: onClear,
+              icon: const Icon(Icons.close_rounded, size: 18),
+              label: Text(strings.clearSearchAction),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

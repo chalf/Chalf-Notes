@@ -2,8 +2,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 
-/// Paragraph presets matching Samsung Notes 4.4 measured values
-/// (see `docs/KE_HOACH_FLUTTER.md` §P2 & `BAO_CAO_GIAI_QUYET_DIEM_CHUA_RO.md`).
+/// Heading and body styles available in the "Aa" menu.
 enum ParagraphPreset {
   h1(
     fontSize: 21,
@@ -75,9 +74,9 @@ enum ParagraphPreset {
   }
 }
 
-/// Samsung Notes font size lists (from `arrays.xml`).
-class SamsungFontSizes {
-  const SamsungFontSizes._();
+/// Font sizes available on phones and tablets.
+class EditorFontSizes {
+  const EditorFontSizes._();
 
   static const List<int> phone = <int>[
     6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
@@ -181,8 +180,8 @@ class EditorColorPalettes {
   ];
 }
 
-/// Builds [DefaultStyles] for [QuillEditor] matching the Samsung 4.4 "Aa" table
-/// and adapting text/placeholder colors to Light & Dark themes.
+/// Builds [DefaultStyles] for [QuillEditor] using the paragraph presets
+/// and theme-aware text and placeholder colors.
 ///
 /// Note (BUG-6): Block heading styles intentionally use `FontWeight.w400` so
 /// bold is controlled explicitly via inline `Attribute.bold` (applied when

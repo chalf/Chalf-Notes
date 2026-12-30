@@ -1,6 +1,7 @@
 import 'package:drift/drift.dart';
 
 import '../domain/note.dart';
+import '../domain/search_fold.dart';
 import 'database/app_database.dart';
 import 'note_json_codec.dart';
 
@@ -9,11 +10,182 @@ class NoteRepository {
 
   final AppDatabase _db;
 
+  /// Caches `(rawDraftJson, officialBodyDeltaJson, useDraftForDisplay)` per
+  /// note ID so repeated queries on notes with drafts run in O(1) without
+  /// re-decoding JSON, while immediately detecting corrupted drafts or
+  /// unreadable official Deltas (BUG-36, BUG-45, PERF-7).
+  final Map<String, (String, String, bool)> _draftValidityCache =
+      <String, (String, String, bool)>{};
+
   Stream<List<Note>> watchAllNotes({
     NoteSortOrder sortOrder = NoteSortOrder.updatedDesc,
   }) {
+    return watchNotes(sortOrder: sortOrder);
+  }
+
+  /// Watches notes ordered by [sortOrder], optionally filtered by [searchQuery]
+  /// using SQLite `instr(plain_folded, :q) > 0` as a fast pre-filter followed
+  /// by exact [SearchFold.hasMatchInNote] cluster-boundary verification on the
+  /// effective content (valid draft if present, else official note) (R10, BUG-24, BUG-25).
+  Stream<List<Note>> watchNotes({
+    NoteSortOrder sortOrder = NoteSortOrder.updatedDesc,
+    String searchQuery = '',
+  }) {
     final query = _db.select(_db.notes)..orderBy(_orderTerms(sortOrder));
-    return query.watch().map((rows) => rows.map(_mapRow).toList());
+    final foldedQuery = SearchFold.foldQuery(searchQuery);
+    if (foldedQuery.isNotEmpty) {
+      // BUG-36: Include rows with non-null draft_json (normally 0–1 rows) so
+      // _rowMatchesFoldedQuery can fall back to official content if a draft was
+      // corrupted mid-session while plain_folded still holds the draft text.
+      query.where(
+        (t) =>
+            FunctionCallExpression<int>('instr', [
+              t.plainFolded,
+              Variable.withString(foldedQuery),
+            ]).isBiggerThanValue(0) |
+            t.draftJson.isNotNull(),
+      );
+    }
+    return query.watch().map((rows) {
+      if (foldedQuery.isEmpty) {
+        return rows.map(_mapRow).toList();
+      }
+      return <Note>[
+        for (final row in rows)
+          if (_rowMatchesFoldedQuery(row, searchQuery, foldedQuery))
+            _mapRow(row),
+      ];
+    });
+  }
+
+  Future<List<Note>> searchNotes(
+    String searchQuery, {
+    NoteSortOrder sortOrder = NoteSortOrder.updatedDesc,
+  }) async {
+    final query = _db.select(_db.notes)..orderBy(_orderTerms(sortOrder));
+    final foldedQuery = SearchFold.foldQuery(searchQuery);
+    if (foldedQuery.isNotEmpty) {
+      // BUG-36: Include rows with non-null draft_json (normally 0–1 rows) so
+      // _rowMatchesFoldedQuery can fall back to official content if a draft was
+      // corrupted mid-session while plain_folded still holds the draft text.
+      query.where(
+        (t) =>
+            FunctionCallExpression<int>('instr', [
+              t.plainFolded,
+              Variable.withString(foldedQuery),
+            ]).isBiggerThanValue(0) |
+            t.draftJson.isNotNull(),
+      );
+    }
+    final rows = await query.get();
+    if (foldedQuery.isEmpty) {
+      return rows.map(_mapRow).toList();
+    }
+    return <Note>[
+      for (final row in rows)
+        if (_rowMatchesFoldedQuery(row, searchQuery, foldedQuery)) _mapRow(row),
+    ];
+  }
+
+  /// Rebuilds `plain_folded` for all stored notes using their effective
+  /// content (valid draft if present, else official note) without altering
+  /// timestamps or drafts (BUG-28).
+  Future<int> rebuildSearchIndex() async {
+    final rows = await _db.select(_db.notes).get();
+    var updated = 0;
+    await _db.batch((b) {
+      for (final row in rows) {
+        final note = _mapRow(row);
+        final (effTitle, effBody) = _effectiveTitleAndBody(note);
+        final rebuilt = SearchFold.foldForIndex(effTitle, effBody);
+        if (rebuilt != row.plainFolded) {
+          b.update(
+            _db.notes,
+            NotesCompanion(plainFolded: Value(rebuilt)),
+            where: (t) => t.id.equals(row.id),
+          );
+          updated++;
+        }
+      }
+    });
+    return updated;
+  }
+
+  (String, String) _effectiveTitleAndBody(Note note) {
+    return NoteJsonCodec.resolveDisplayedContent(
+      officialTitle: note.title,
+      officialBodyDeltaJson: note.bodyDeltaJson,
+      rawDraftJson: note.draftJson,
+    );
+  }
+
+  /// Fast O(1) cluster-boundary check directly on `row.plainFolded` without
+  /// JSON-decoding `bodyDeltaJson` or re-folding the note body (PERF-6, PERF-7).
+  /// Uses the exact same display-priority rule as `EditorScreen` (BUG-45):
+  /// a draft is only used for search when BOTH the official Delta is readable
+  /// AND `draftJson` is valid; otherwise search matches the official content.
+  bool _rowMatchesFoldedQuery(
+    NoteRow row,
+    String rawQuery,
+    String foldedQuery,
+  ) {
+    final rawDraft = row.draftJson;
+    if (rawDraft != null) {
+      bool useDraft;
+      final cached = _draftValidityCache[row.id];
+      if (cached != null &&
+          cached.$1 == rawDraft &&
+          cached.$2 == row.bodyDeltaJson) {
+        useDraft = cached.$3;
+      } else {
+        final fromOpen = _db.initialValidatedDrafts[row.id];
+        if (fromOpen != null &&
+            fromOpen.$1 == rawDraft &&
+            fromOpen.$2 == row.bodyDeltaJson) {
+          useDraft = fromOpen.$3;
+          _draftValidityCache[row.id] = fromOpen;
+        } else {
+          useDraft =
+              NoteJsonCodec.tryDecodeDraft(rawDraft) != null &&
+              NoteJsonCodec.tryParseDeltaJson(row.bodyDeltaJson) != null;
+          _draftValidityCache[row.id] = (
+            rawDraft,
+            row.bodyDeltaJson,
+            useDraft,
+          );
+        }
+      }
+      if (!useDraft) {
+        return SearchFold.hasMatchInNote(
+          title: row.title,
+          bodyPlain: Note.extractPlainTextFromDeltaJson(row.bodyDeltaJson),
+          query: rawQuery,
+        );
+      }
+    }
+    return SearchFold.hasClusterMatchInFoldedIndex(
+      row.plainFolded,
+      foldedQuery,
+    );
+  }
+
+  /// Repairs `plain_folded` to match the official note content when a row is
+  /// found to carry an invalid `draft_json`, without modifying `updated_at` or
+  /// official note fields (BUG-36, BUG-37).
+  Future<void> repairCorruptedDraftIndex(String id) async {
+    final row = await (_db.select(
+      _db.notes,
+    )..where((t) => t.id.equals(id))).getSingleOrNull();
+    if (row == null || row.draftJson == null) return;
+    if (NoteJsonCodec.tryDecodeDraft(row.draftJson) != null) return;
+
+    final officialBody = Note.extractPlainTextFromDeltaJson(row.bodyDeltaJson);
+    final rebuilt = SearchFold.foldForIndex(row.title, officialBody);
+    if (rebuilt != row.plainFolded) {
+      await (_db.update(_db.notes)..where((t) => t.id.equals(id))).write(
+        NotesCompanion(plainFolded: Value(rebuilt)),
+      );
+    }
   }
 
   Future<List<Note>> getAllNotes({
@@ -39,8 +211,12 @@ class NoteRepository {
   }
 
   /// Official save: persists full note content and clears any pending draft.
-  /// Refuses to create a brand-new database record for an empty note.
+  /// Refuses to create a brand-new database record for an empty note, and
+  /// refuses invalid Deltas or strokes (BUG-38).
   Future<bool> saveNote(Note note) async {
+    if (!NoteJsonCodec.isValidNoteForSave(note)) {
+      return false;
+    }
     final exists = await noteExists(note.id);
     if (!exists && note.isContentEmpty) {
       return false;
@@ -50,12 +226,22 @@ class NoteRepository {
     final folded = NoteJsonCodec.foldPlainText(note.title, plain);
     final official = note.copyWith(plainFolded: folded, clearDraft: true);
     await _db.into(_db.notes).insertOnConflictUpdate(_toRow(official));
+    _draftValidityCache.remove(note.id);
+    _db.initialValidatedDrafts.remove(note.id);
     return true;
   }
 
   /// Undo deletion without promoting a draft or changing the sort order.
+  /// Ensures `plainFolded` matches the effective content (valid draft or
+  /// official note) so list search remains consistent (BUG-25, BUG-28).
   Future<void> restoreNote(Note note) async {
-    await _db.into(_db.notes).insert(_toRow(note));
+    _draftValidityCache.remove(note.id);
+    _db.initialValidatedDrafts.remove(note.id);
+    final (effTitle, effBody) = _effectiveTitleAndBody(note);
+    final normalized = note.copyWith(
+      plainFolded: SearchFold.foldForIndex(effTitle, effBody),
+    );
+    await _db.into(_db.notes).insert(_toRow(normalized));
   }
 
   NotesCompanion _toRow(Note note) {
@@ -74,25 +260,55 @@ class NoteRepository {
 
   /// 10-second auto-save draft: stores versioned draft JSON without creating a
   /// record for an empty new note.
+  ///
+  /// Validates [draft] through [NoteJsonCodec.tryEncodeValidatedDraft] BEFORE
+  /// mutating SQLite, `plain_folded`, or `_draftValidityCache` so invalid
+  /// inputs are cleanly rejected and cached vs uncached repositories never
+  /// diverge (BUG-38).
   Future<bool> saveDraft({
     required Note baseNote,
     required NoteDraft draft,
   }) async {
+    final encodedDraft = NoteJsonCodec.tryEncodeValidatedDraft(draft);
+    if (encodedDraft == null) {
+      return false;
+    }
+
     final draftPlain = Note.extractPlainTextFromDeltaJson(draft.bodyDeltaJson);
     final isDraftEmpty =
         draft.title.trim().isEmpty &&
         draftPlain.trim().isEmpty &&
         draft.strokes.isEmpty;
 
-    final exists = await noteExists(baseNote.id);
+    final existingRow = await (_db.select(
+      _db.notes,
+    )..where((t) => t.id.equals(baseNote.id))).getSingleOrNull();
+    final exists = existingRow != null;
     if (!exists && isDraftEmpty) {
       return false;
     }
 
-    final encodedDraft = NoteJsonCodec.encodeDraft(draft);
     if (exists) {
+      // BUG-25 & BUG-45: Index the exact content EditorScreen will display
+      // (draft only when official Delta is readable; official text otherwise).
+      final officialReadable =
+          NoteJsonCodec.tryParseDeltaJson(existingRow.bodyDeltaJson) != null;
+      final folded = officialReadable
+          ? NoteJsonCodec.foldPlainText(draft.title, draftPlain)
+          : NoteJsonCodec.foldPlainText(
+              existingRow.title,
+              Note.extractPlainTextFromDeltaJson(existingRow.bodyDeltaJson),
+            );
       await (_db.update(_db.notes)..where((t) => t.id.equals(baseNote.id)))
-          .write(NotesCompanion(draftJson: Value(encodedDraft)));
+          .write(
+            NotesCompanion(
+              draftJson: Value(encodedDraft),
+              plainFolded: Value(folded),
+            ),
+          );
+      final entry = (encodedDraft, existingRow.bodyDeltaJson, officialReadable);
+      _draftValidityCache[baseNote.id] = entry;
+      _db.initialValidatedDrafts[baseNote.id] = entry;
       return true;
     }
 
@@ -114,10 +330,15 @@ class NoteRepository {
             draftJson: Value(encodedDraft),
           ),
         );
+    final entry = (encodedDraft, draft.bodyDeltaJson, true);
+    _draftValidityCache[baseNote.id] = entry;
+    _db.initialValidatedDrafts[baseNote.id] = entry;
     return true;
   }
 
   Future<int> deleteNote(String id) {
+    _draftValidityCache.remove(id);
+    _db.initialValidatedDrafts.remove(id);
     return (_db.delete(_db.notes)..where((t) => t.id.equals(id))).go();
   }
 

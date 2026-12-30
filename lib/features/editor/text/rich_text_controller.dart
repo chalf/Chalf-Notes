@@ -32,8 +32,7 @@ class _ParagraphSpan {
   final int indentLevel;
 }
 
-/// Immutable snapshot of all formatting controls at the current caret or
-/// selection, mirroring Samsung Notes' `SpanStates` + `RtChecker`.
+/// Immutable snapshot of formatting at the caret or across the selection.
 ///
 /// [fontSize] is `null` when a multi-range selection contains mixed effective
 /// font sizes, and non-null when every character in the selection shares the
@@ -45,7 +44,7 @@ class RichTextFormatState {
     this.isItalic = false,
     this.isUnderline = false,
     this.isStrikeThrough = false,
-    this.fontSize = SamsungFontSizes.defaultSize,
+    this.fontSize = EditorFontSizes.defaultSize,
     this.textColorHex,
     this.bgColorHex,
     this.preset = ParagraphPreset.body1,

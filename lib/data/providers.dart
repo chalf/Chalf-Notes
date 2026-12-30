@@ -28,8 +28,34 @@ final noteSortOrderProvider =
       NoteSortOrderNotifier.new,
     );
 
+class NoteSearchQueryNotifier extends Notifier<String> {
+  @override
+  String build() => '';
+
+  void setQuery(String query) {
+    if (state != query) {
+      state = query;
+    }
+  }
+
+  void clear() {
+    if (state.isNotEmpty) {
+      state = '';
+    }
+  }
+}
+
+final noteSearchQueryProvider =
+    NotifierProvider<NoteSearchQueryNotifier, String>(
+      NoteSearchQueryNotifier.new,
+    );
+
 final notesListProvider = StreamProvider<List<Note>>((ref) {
   final repository = ref.watch(noteRepositoryProvider);
   final sortOrder = ref.watch(noteSortOrderProvider);
-  return repository.watchAllNotes(sortOrder: sortOrder);
+  final searchQuery = ref.watch(noteSearchQueryProvider);
+  return repository.watchNotes(
+    sortOrder: sortOrder,
+    searchQuery: searchQuery,
+  );
 });
