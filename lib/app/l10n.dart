@@ -138,6 +138,61 @@ class AppStrings {
   String get presetBody1 => isVietnamese ? 'Nội dung 1' : 'Body 1';
   String get presetBody2 => isVietnamese ? 'Nội dung 2' : 'Body 2';
 
+  // Insert / Attachments & Table (P5)
+  String get insertTooltip => isVietnamese ? 'Chèn nội dung' : 'Insert';
+  String get insertImage => isVietnamese ? 'Ảnh từ thư viện' : 'Photo gallery';
+  String get insertCamera => isVietnamese ? 'Chụp ảnh' : 'Camera';
+  String get insertAudio => isVietnamese ? 'File âm thanh' : 'Audio file';
+  String get insertTable => isVietnamese ? 'Bảng' : 'Table';
+  String get attachmentMissing =>
+      isVietnamese ? 'Không tìm thấy tệp đính kèm' : 'Attachment file not found';
+  String get attachmentUnsupported => isVietnamese
+      ? 'Định dạng tệp không được hỗ trợ.'
+      : 'Unsupported file format.';
+  String get attachmentTooLarge => isVietnamese
+      ? 'Tệp vượt quá dung lượng cho phép.'
+      : 'File exceeds the maximum allowed size.';
+  String get attachmentImportFailed => isVietnamese
+      ? 'Không thể chèn tệp đính kèm. Vui lòng thử lại.'
+      : 'Could not import attachment. Please try again.';
+  String attachmentPartialFailed(int added, int failed) => isVietnamese
+      ? 'Đã chèn $added ảnh ($failed tệp không hợp lệ bị bỏ qua).'
+      : 'Inserted $added images ($failed invalid files skipped).';
+  String get mediaCrop => isVietnamese ? 'Xén ảnh' : 'Crop';
+  String get mediaPaste => isVietnamese ? 'Dán từ Chalf Notes' : 'Paste from Chalf Notes';
+  String get mediaCopied => isVietnamese ? 'Chọn + để dán trong Chalf Notes' : 'Tap + to paste in Chalf Notes';
+  String get mediaResetSize => isVietnamese ? 'Kích thước mặc định' : 'Reset size';
+  String get mediaResize => isVietnamese ? 'Đổi kích thước' : 'Resize';
+  String get mediaApply => isVietnamese ? 'Áp dụng' : 'Apply';
+  String get deleteEmbedTooltip => isVietnamese ? 'Xóa mục này' : 'Remove item';
+  String get audioPlayTooltip => isVietnamese ? 'Phát' : 'Play';
+  String get audioPauseTooltip => isVietnamese ? 'Tạm dừng' : 'Pause';
+  String get audioLoadError => isVietnamese
+      ? 'Không thể phát tệp âm thanh.'
+      : 'Unable to play audio file.';
+  String get tableCreateTitle => isVietnamese ? 'Chèn bảng' : 'Insert table';
+  String get tableRowsLabel => isVietnamese ? 'Số hàng' : 'Rows';
+  String get tableColsLabel => isVietnamese ? 'Số cột' : 'Columns';
+  String get tableHeaderRowLabel =>
+      isVietnamese ? 'Hàng tiêu đề' : 'Header row';
+  String get tableInsertAction => isVietnamese ? 'Chèn' : 'Insert';
+  String get cancelAction => isVietnamese ? 'Hủy' : 'Cancel';
+  String get tableAddRowAbove =>
+      isVietnamese ? 'Thêm hàng trên' : 'Add row above';
+  String get tableAddRowBelow =>
+      isVietnamese ? 'Thêm hàng dưới' : 'Add row below';
+  String get tableDeleteRow => isVietnamese ? 'Xóa hàng' : 'Delete row';
+  String get tableAddColLeft =>
+      isVietnamese ? 'Thêm cột trái' : 'Add column left';
+  String get tableAddColRight =>
+      isVietnamese ? 'Thêm cột phải' : 'Add column right';
+  String get tableDeleteCol => isVietnamese ? 'Xóa cột' : 'Delete column';
+  String get tableToggleHeader =>
+      isVietnamese ? 'Bật/tắt hàng tiêu đề' : 'Toggle header row';
+  String get tableCellBg => isVietnamese ? 'Màu nền ô' : 'Cell color';
+  String get tableDelete => isVietnamese ? 'Xóa bảng' : 'Delete table';
+  String get tableCellHint => isVietnamese ? 'Nhập...' : 'Type...';
+
   // Settings
   String get settingsTitle => isVietnamese ? 'Cài đặt' : 'Settings';
   String get themeSection => isVietnamese ? 'Giao diện' : 'Theme';

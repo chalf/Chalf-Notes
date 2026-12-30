@@ -121,18 +121,58 @@ class RichTextFormatState {
 /// - Paragraph presets apply bold explicitly so `B` can toggle it off (BUG-6).
 class RichTextController extends ChangeNotifier {
   RichTextController({
-    required this.quillController,
+    required QuillController quillController,
     required this.history,
-  }) {
+  }) : _primaryController = quillController {
     _state = _computeState();
-    quillController.addListener(_onQuillChanged);
+    _primaryController.addListener(_onQuillChanged);
   }
 
   static const int minIndent = 0;
   static const int maxIndent = 16;
 
-  final QuillController quillController;
+  final QuillController _primaryController;
   final UnifiedHistory history;
+
+  QuillController? _overrideController;
+  VoidCallback? _overrideOnMutated;
+
+  QuillController get quillController =>
+      _overrideController ?? _primaryController;
+
+  /// Temporarily redirects all toolbar formatting and state inspection to an
+  /// active nested editor (e.g. a focused table cell). Pass `null` to return
+  /// to the primary document controller.
+  void setActiveController(
+    QuillController? controller, {
+    VoidCallback? onMutated,
+  }) {
+    final target = identical(controller, _primaryController)
+        ? null
+        : controller;
+    if (identical(_overrideController, target) &&
+        _overrideOnMutated == onMutated) {
+      return;
+    }
+    quillController.removeListener(_onQuillChanged);
+    _overrideController = target;
+    _overrideOnMutated = target == null ? null : onMutated;
+    quillController.addListener(_onQuillChanged);
+    final next = _computeState();
+    if (next != _state) {
+      _state = next;
+      notifyListeners();
+    }
+  }
+
+  void _runGrouped(VoidCallback action) {
+    if (_overrideController != null) {
+      action();
+      _overrideOnMutated?.call();
+    } else {
+      history.runTextGroup(action);
+    }
+  }
 
   late RichTextFormatState _state;
   RichTextFormatState get formatState => _state;
@@ -360,7 +400,7 @@ class RichTextController extends ChangeNotifier {
   void toggleStrikeThrough() => _toggleInline(Attribute.strikeThrough);
 
   void _toggleInline(Attribute<bool?> attr) {
-    history.runTextGroup(() {
+    _runGrouped(() {
       final isActive = quillController
           .getSelectionStyle()
           .attributes
@@ -382,7 +422,7 @@ class RichTextController extends ChangeNotifier {
   void setFontSize(int size) {
     final clamped = size.clamp(1, 64);
     final sel = quillController.selection;
-    history.runTextGroup(() {
+    _runGrouped(() {
       if (sel.isCollapsed) {
         final presetDefault = _state.preset.fontSize;
         if (clamped == presetDefault) {
@@ -424,7 +464,7 @@ class RichTextController extends ChangeNotifier {
   // --- Text color & background highlight ---
 
   void setTextColor(String? hexColor) {
-    history.runTextGroup(() {
+    _runGrouped(() {
       if (hexColor == null || hexColor.isEmpty) {
         quillController.formatSelection(Attribute.clone(Attribute.color, null));
       } else {
@@ -437,7 +477,7 @@ class RichTextController extends ChangeNotifier {
   }
 
   void setBackgroundColor(String? hexColor) {
-    history.runTextGroup(() {
+    _runGrouped(() {
       if (hexColor == null || hexColor.isEmpty) {
         quillController.formatSelection(
           Attribute.clone(Attribute.background, null),
@@ -466,7 +506,7 @@ class RichTextController extends ChangeNotifier {
       Attribute.bold.key: preset.isBold ? true : null,
     };
 
-    history.runTextGroup(() {
+    _runGrouped(() {
       final paragraphs = _selectedParagraphs();
       final delta = Delta();
       var cursor = 0;
@@ -530,7 +570,7 @@ class RichTextController extends ChangeNotifier {
       if (listValue != null) Attribute.header.key: null,
     };
 
-    history.runTextGroup(() {
+    _runGrouped(() {
       _composeBlockAttributes(_selectedParagraphs(), (_) => blockAttrs);
     });
     _syncState();
@@ -546,7 +586,7 @@ class RichTextController extends ChangeNotifier {
       EditorAlignOption.justify => Attribute.justifyAlignment.value,
     };
 
-    history.runTextGroup(() {
+    _runGrouped(() {
       _composeBlockAttributes(
         _selectedParagraphs(),
         (_) => <String, dynamic>{Attribute.align.key: alignValue},
@@ -571,7 +611,7 @@ class RichTextController extends ChangeNotifier {
     }
     if (changes.isEmpty) return;
 
-    history.runTextGroup(() {
+    _runGrouped(() {
       final delta = Delta();
       var cursor = 0;
       for (final (para, next) in changes) {

@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:chalf_notes/app/app.dart';
+import 'package:chalf_notes/data/attachment_storage.dart';
+import 'package:chalf_notes/data/database/app_database.dart';
+import 'package:chalf_notes/data/note_repository.dart';
+import 'package:chalf_notes/data/providers.dart';
+import 'package:chalf_notes/features/editor/media/media_picker_service.dart';
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_quill/flutter_quill.dart' show QuillEditor;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+final List<int> _kSamplePngBytes = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+);
+
+/// Minimal valid 16-bit mono 8 kHz PCM WAV (0.1s silence) for real audio
+/// playback verification on Android ExoPlayer and iOS AVPlayer.
+Uint8List _buildMinimalWavBytes() {
+  const sampleRate = 8000;
+  const numSamples = 800; // 0.1s
+  const dataSize = numSamples * 2;
+  final bytes = ByteData(44 + dataSize);
+  void writeAscii(int offset, String s) {
+    for (var i = 0; i < s.length; i++) {
+      bytes.setUint8(offset + i, s.codeUnitAt(i));
+    }
+  }
+
+  writeAscii(0, 'RIFF');
+  bytes.setUint32(4, 36 + dataSize, Endian.little);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  bytes.setUint32(16, 16, Endian.little); // PCM chunk size
+  bytes.setUint16(20, 1, Endian.little); // PCM format
+  bytes.setUint16(22, 1, Endian.little); // mono
+  bytes.setUint32(24, sampleRate, Endian.little);
+  bytes.setUint32(28, sampleRate * 2, Endian.little);
+  bytes.setUint16(32, 2, Endian.little);
+  bytes.setUint16(34, 16, Endian.little);
+  writeAscii(36, 'data');
+  bytes.setUint32(40, dataSize, Endian.little);
+  return bytes.buffer.asUint8List();
+}
+
+class _DeviceMockMediaPicker extends MediaPickerService {
+  List<PickedMediaFile> nextImages = const <PickedMediaFile>[];
+  PickedMediaFile? nextCameraImage;
+  PickedMediaFile? nextAudio;
+
+  @override
+  Future<List<PickedMediaFile>> pickMultipleImages() async => nextImages;
+
+  @override
+  Future<PickedMediaFile?> captureCameraImage() async => nextCameraImage;
+
+  @override
+  Future<List<PickedMediaFile>> retrieveLostCameraImages() async =>
+      const <PickedMediaFile>[];
+
+  @override
+  Future<PickedMediaFile?> pickAudioFile() async => nextAudio;
+}
+
+void main() {
+  IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets(
+    'P5 device verification: image, camera, audio, table, Undo/Redo, and search',
+    (tester) async {
+      final docsDir = await getApplicationDocumentsDirectory();
+      final testRoot = Directory(
+        p.join(
+          docsDir.path,
+          'p5_integration_test_${DateTime.now().millisecondsSinceEpoch}',
+        ),
+      )..createSync(recursive: true);
+      final srcDir = Directory(p.join(testRoot.path, 'src'))
+        ..createSync(recursive: true);
+
+      final img1 = File(p.join(srcDir.path, 'gallery_1.png'))
+        ..writeAsBytesSync(_kSamplePngBytes, flush: true);
+      final img2 = File(p.join(srcDir.path, 'gallery_2.png'))
+        ..writeAsBytesSync(_kSamplePngBytes, flush: true);
+      final camImg = File(p.join(srcDir.path, 'camera_1.png'))
+        ..writeAsBytesSync(_kSamplePngBytes, flush: true);
+      final wavFile = File(p.join(srcDir.path, 'sample_voice.wav'))
+        ..writeAsBytesSync(_buildMinimalWavBytes(), flush: true);
+
+      final db = AppDatabase(NativeDatabase.memory());
+      final repo = NoteRepository(db);
+      final storage = AttachmentStorage(
+        rootDirProvider: () async => testRoot,
+        initialRootDir: testRoot,
+      );
+      final picker = _DeviceMockMediaPicker();
+
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 50));
+        await db.close();
+        if (testRoot.existsSync()) {
+          testRoot.deleteSync(recursive: true);
+        }
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(db),
+            noteRepositoryProvider.overrideWithValue(repo),
+            attachmentStorageProvider.overrideWithValue(storage),
+            mediaPickerServiceProvider.overrideWithValue(picker),
+          ],
+          child: const ChalfNotesApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open a new note
+      await tester.tap(find.byType(FloatingActionButton));
+      await tester.pumpAndSettle();
+
+      // 1. Insert 2 gallery images -> 1 Undo removes both, 1 Redo restores both
+      picker.nextImages = <PickedMediaFile>[
+        PickedMediaFile(path: img1.path, name: 'gallery_1.png'),
+        PickedMediaFile(path: img2.path, name: 'gallery_2.png'),
+      ];
+      await tester.tap(find.byKey(const Key('editor_insert_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('insert_image_action')));
+      await tester.pumpAndSettle(const Duration(milliseconds: 400));
+      expect(find.byKey(const Key('image_embed_view')), findsNWidgets(2));
+
+      await tester.tap(find.byIcon(Icons.undo_rounded));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('image_embed_view')), findsNothing);
+
+      await tester.tap(find.byIcon(Icons.redo_rounded));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('image_embed_view')), findsNWidgets(2));
+
+      final firstImage = find.byKey(const Key('image_embed_view')).first;
+      final editor = tester.widget<QuillEditor>(find.byType(QuillEditor));
+      final images = find.byKey(const Key('image_embed_view'));
+      expect(
+        tester.getTopLeft(firstImage).dx,
+        closeTo(tester.getTopLeft(find.byType(QuillEditor)).dx, 1),
+      );
+      expect(
+        tester.getBottomLeft(images.last).dy,
+        closeTo(tester.getBottomLeft(firstImage).dy, 1),
+      );
+      expect(
+        tester.getTopLeft(images.last).dx,
+        closeTo(tester.getTopRight(firstImage).dx, 1),
+      );
+      await tester.ensureVisible(firstImage);
+      await tester.pumpAndSettle();
+      await tester.tap(firstImage);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('crop_image')), findsOneWidget);
+      expect(editor.focusNode.hasFocus, isFalse);
+      final width = tester.getSize(firstImage).width;
+      await tester.drag(
+        find.byKey(const Key('image_resize_handle')),
+        const Offset(46, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.getSize(firstImage).width, greaterThan(width));
+
+      final enlarged = tester.getSize(firstImage).width;
+      final center = tester.getCenter(firstImage);
+      final topFinger = await tester.startGesture(
+        center - const Offset(0, 26),
+        pointer: 81,
+      );
+      final bottomFinger = await tester.startGesture(
+        center + const Offset(0, 26),
+        pointer: 82,
+      );
+      await bottomFinger.moveBy(const Offset(0, -20));
+      await tester.pump();
+      await bottomFinger.up();
+      await topFinger.up();
+      await tester.pumpAndSettle();
+      expect(tester.getSize(firstImage).width, lessThan(enlarged));
+      expect(editor.focusNode.hasFocus, isFalse);
+
+      // 2. Capture camera photo
+      picker.nextCameraImage = PickedMediaFile(
+        path: camImg.path,
+        name: 'camera_1.png',
+      );
+      await tester.tap(find.byKey(const Key('editor_insert_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('insert_camera_action')));
+      await tester.pumpAndSettle(const Duration(milliseconds: 400));
+      expect(find.byKey(const Key('image_embed_view')), findsNWidgets(3));
+
+      // 3. Insert WAV audio and test real player play/pause
+      picker.nextAudio = PickedMediaFile(
+        path: wavFile.path,
+        name: 'sample_voice.wav',
+      );
+      await tester.tap(find.byKey(const Key('editor_insert_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('insert_audio_action')));
+      await tester.pumpAndSettle(const Duration(milliseconds: 400));
+      expect(find.byKey(const Key('audio_play_pause_button')), findsOneWidget);
+
+      await tester.ensureVisible(
+        find.byKey(const Key('audio_play_pause_button')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('audio_play_pause_button')));
+      await tester.pumpAndSettle(const Duration(milliseconds: 300));
+
+      expect(editor.focusNode.hasFocus, isFalse);
+      await tester.tap(find.text('sample_voice.wav'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('copy_audio')), findsOneWidget);
+      expect(editor.focusNode.hasFocus, isFalse);
+      // 4. Insert 3x6 table, type in cell, add row, save and search
+      await tester.tap(find.byKey(const Key('editor_insert_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('insert_table_action')));
+      await tester.pumpAndSettle();
+      for (var i = 0; i < 3; i++) {
+        await tester.tap(find.byKey(const Key('table_cols_inc')));
+        await tester.pump();
+      }
+      await tester.tap(find.byKey(const Key('table_insert_confirm_button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('table_embed_container')), findsOneWidget);
+      expect(find.byKey(const Key('table_horizontal_scroll')), findsOneWidget);
+
+      await tester.ensureVisible(find.byKey(const Key('table_cell_0_0')));
+      await tester.pumpAndSettle();
+      final cell = tester.widget<QuillEditor>(
+        find.byKey(const Key('table_cell_0_0')),
+      );
+      expect(cell.focusNode.hasPrimaryFocus, isTrue);
+      cell.controller.replaceText(
+        0,
+        0,
+        'Bảng kiểm thử P5',
+        const TextSelection.collapsed(offset: 16),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+
+      expect(
+        tester
+            .widget<QuillEditor>(find.byType(QuillEditor).first)
+            .focusNode
+            .hasFocus,
+        isFalse,
+      );
+      expect(
+        tester
+            .widget<QuillEditor>(find.byType(QuillEditor).first)
+            .config
+            .showCursor,
+        isFalse,
+      );
+      expect(cell.controller.document.toPlainText().trim(), 'Bảng kiểm thử P5');
+      // Save via Back and verify P4 search finds table cell text
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+
+      final matches = await repo.searchNotes('bảng kiểm thử p5');
+      expect(matches.length, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}

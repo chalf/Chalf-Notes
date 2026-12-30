@@ -26,6 +26,10 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Chalf Notes needs camera access to take photos and insert them into your notes.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Chalf Notes needs photo library access to insert images into your notes.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

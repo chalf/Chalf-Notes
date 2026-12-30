@@ -278,6 +278,7 @@ class NoteRepository {
     final isDraftEmpty =
         draft.title.trim().isEmpty &&
         draftPlain.trim().isEmpty &&
+        !Note.hasEmbedsInDeltaJson(draft.bodyDeltaJson) &&
         draft.strokes.isEmpty;
 
     final existingRow = await (_db.select(

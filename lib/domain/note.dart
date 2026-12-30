@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'embeds.dart';
 import 'stroke.dart';
 
 const String kEmptyDeltaJson = '[{"insert":"\\n"}]';
@@ -53,9 +54,12 @@ class Note {
 
   String get bodyPlainText => extractPlainTextFromDeltaJson(bodyDeltaJson);
 
+  bool get hasEmbeds => hasEmbedsInDeltaJson(bodyDeltaJson);
+
   bool get isContentEmpty =>
       title.trim().isEmpty &&
       bodyPlainText.trim().isEmpty &&
+      !hasEmbeds &&
       strokes.isEmpty;
 
   String get displayTitle {
@@ -108,14 +112,44 @@ class Note {
     );
   }
 
+  static bool hasEmbedsInDeltaJson(String deltaJson) {
+    try {
+      final decoded = jsonDecode(deltaJson);
+      if (decoded is! List) return false;
+      for (final op in decoded) {
+        if (op is Map && op['insert'] is Map && (op['insert'] as Map).isNotEmpty) {
+          return true;
+        }
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static String extractPlainTextFromDeltaJson(String deltaJson) {
     try {
       final decoded = jsonDecode(deltaJson);
       if (decoded is! List) return '';
       final buffer = StringBuffer();
       for (final op in decoded) {
-        if (op is Map && op['insert'] is String) {
-          buffer.write(op['insert'] as String);
+        if (op is! Map) continue;
+        final ins = op['insert'];
+        if (ins is String) {
+          buffer.write(ins);
+        } else if (ins is Map) {
+          final tableRaw = ins[NoteEmbedTypes.table];
+          if (tableRaw != null) {
+            final table = TableEmbedData.tryFromPayload(tableRaw);
+            final tableText = table?.extractPlainText() ?? '';
+            if (tableText.isNotEmpty) {
+              if (buffer.isNotEmpty && !buffer.toString().endsWith('\n')) {
+                buffer.write('\n');
+              }
+              buffer.write(tableText);
+              buffer.write('\n');
+            }
+          }
         }
       }
       return buffer.toString();

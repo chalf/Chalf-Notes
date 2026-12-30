@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import 'dart:convert';
+import 'dart:ui' show Rect;
+
+import 'package:flutter_quill/flutter_quill.dart';
+
+/// Maximum dimensions enforced for table embeds to keep rendering & memory
+/// predictable across mobile and tablet devices.
+const int kMinTableRows = 1;
+const int kMaxTableRows = 50;
+const int kMinTableCols = 1;
+const int kMaxTableCols = 20;
+
+/// Custom BlockEmbed keys registered in `NoteJsonCodec.supportedEmbedTypes`.
+class NoteEmbedTypes {
+  const NoteEmbedTypes._();
+
+  static const String image = 'image';
+  static const String audio = 'audio';
+  static const String table = 'table';
+
+  static const Set<String> all = <String>{image, audio, table};
+}
+
+/// Validates that an attachment [path] stored inside Delta JSON is a safe
+/// relative path under `attachments/` (no path traversal, no absolute paths).
+bool isSafeAttachmentRelativePath(String path) {
+  if (path.isEmpty || path.length > 512) return false;
+  if (path.startsWith('/') || path.startsWith('\\')) return false;
+  if (path.contains('\\')) return false;
+  if (!path.startsWith('attachments/')) return false;
+  final segments = path.split('/');
+  if (segments.length < 3) return false;
+  for (final seg in segments) {
+    if (seg.isEmpty || seg == '.' || seg == '..') return false;
+  }
+  return true;
+}
+
+bool _isValidHexColor(String value) {
+  final clean = value.startsWith('#') ? value.substring(1) : value;
+  if (clean.length != 6 && clean.length != 8) return false;
+  for (var i = 0; i < clean.length; i++) {
+    final cu = clean.codeUnitAt(i);
+    final isDigit = cu >= 0x30 && cu <= 0x39;
+    final isUpper = cu >= 0x41 && cu <= 0x46;
+    final isLower = cu >= 0x61 && cu <= 0x66;
+    if (!isDigit && !isUpper && !isLower) return false;
+  }
+  return true;
+}
+
+/// Payload for an inline image `BlockEmbed` (`image`).
+class ImageEmbedData {
+  const ImageEmbedData({
+    required this.path,
+    this.name = '',
+    this.sizeBytes = 0,
+    this.widthFraction,
+    this.crop = const Rect.fromLTRB(0, 0, 1, 1),
+  });
+
+  // Page-relative width and source-relative crop survive rotation and Undo.
+  final double? widthFraction;
+  final Rect crop;
+  ImageEmbedData edited({double? width, Rect? region, String? newPath}) =>
+      ImageEmbedData(
+        path: newPath ?? path,
+        name: name,
+        sizeBytes: sizeBytes,
+        widthFraction: width ?? widthFraction,
+        crop: region ?? crop,
+      );
+
+  final String path;
+  final String name;
+  final int sizeBytes;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'path': path,
+    if (widthFraction != null) 'width': widthFraction,
+    if (crop != const Rect.fromLTRB(0, 0, 1, 1))
+      'crop': [crop.left, crop.top, crop.right, crop.bottom],
+    if (name.isNotEmpty) 'name': name,
+    if (sizeBytes > 0) 'sizeBytes': sizeBytes,
+  };
+
+  String toJsonString() => jsonEncode(toJson());
+
+  BlockEmbed toBlockEmbed() => BlockEmbed(NoteEmbedTypes.image, toJsonString());
+
+  static ImageEmbedData? tryFromPayload(Object? raw) {
+    if (raw is! String || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final path = decoded['path'];
+      if (path is! String || !isSafeAttachmentRelativePath(path)) return null;
+      final name = decoded['name'];
+      if (name != null && name is! String) return null;
+      final sizeBytes = decoded['sizeBytes'];
+      if (sizeBytes != null &&
+          (sizeBytes is! num ||
+              sizeBytes != sizeBytes.toInt() ||
+              sizeBytes < 0)) {
+        return null;
+      }
+      final width = decoded['width'];
+      if (width != null && (width is! num || width <= 0 || width > 1)) {
+        return null;
+      }
+      final region = decoded['crop'];
+      var crop = const Rect.fromLTRB(0, 0, 1, 1);
+      if (region != null) {
+        if (region is! List ||
+            region.length != 4 ||
+            region.any((n) => n is! num || n < 0 || n > 1)) {
+          return null;
+        }
+        final v = region.cast<num>().map((n) => n.toDouble()).toList();
+        crop = Rect.fromLTRB(v[0], v[1], v[2], v[3]);
+        if (crop.width < 0.01 || crop.height < 0.01) return null;
+      }
+      return ImageEmbedData(
+        crop: crop,
+        widthFraction: (width as num?)?.toDouble(),
+        path: path,
+        name: (name as String?) ?? '',
+        sizeBytes: (sizeBytes as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Payload for an inline audio attachment `BlockEmbed` (`audio`).
+class AudioEmbedData {
+  const AudioEmbedData({
+    required this.path,
+    required this.name,
+    this.durationMs = 0,
+    this.sizeBytes = 0,
+  });
+
+  final String path;
+  final String name;
+  final int durationMs;
+  final int sizeBytes;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'path': path,
+    'name': name,
+    if (durationMs > 0) 'durationMs': durationMs,
+    if (sizeBytes > 0) 'sizeBytes': sizeBytes,
+  };
+
+  String toJsonString() => jsonEncode(toJson());
+
+  BlockEmbed toBlockEmbed() => BlockEmbed(NoteEmbedTypes.audio, toJsonString());
+
+  static AudioEmbedData? tryFromPayload(Object? raw) {
+    if (raw is! String || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final path = decoded['path'];
+      if (path is! String || !isSafeAttachmentRelativePath(path)) return null;
+      final name = decoded['name'];
+      if (name is! String || name.isEmpty) return null;
+      final durationMs = decoded['durationMs'];
+      if (durationMs != null &&
+          (durationMs is! num ||
+              durationMs != durationMs.toInt() ||
+              durationMs < 0)) {
+        return null;
+      }
+      final sizeBytes = decoded['sizeBytes'];
+      if (sizeBytes != null &&
+          (sizeBytes is! num ||
+              sizeBytes != sizeBytes.toInt() ||
+              sizeBytes < 0)) {
+        return null;
+      }
+      return AudioEmbedData(
+        path: path,
+        name: name,
+        durationMs: (durationMs as num?)?.toInt() ?? 0,
+        sizeBytes: (sizeBytes as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Single cell inside a [TableEmbedData].
+class TableCellData {
+  const TableCellData({
+    this.text = '',
+    this.deltaJson,
+    this.bg,
+    this.align = 'left',
+  });
+
+  final String text;
+
+  /// Optional Quill Delta JSON string storing inline/block rich formatting
+  /// inside this cell (bold, italic, underline, strike, color, size, lists).
+  final String? deltaJson;
+
+  /// Optional `#RRGGBB` or `#AARRGGBB` background fill color.
+  final String? bg;
+
+  /// One of `'left'`, `'center'`, `'right'`.
+  final String align;
+
+  TableCellData copyWith({
+    String? text,
+    String? deltaJson,
+    bool clearDeltaJson = false,
+    String? bg,
+    bool clearBg = false,
+    String? align,
+  }) {
+    return TableCellData(
+      text: text ?? this.text,
+      deltaJson: clearDeltaJson ? null : (deltaJson ?? this.deltaJson),
+      bg: clearBg ? null : (bg ?? this.bg),
+      align: align ?? this.align,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'text': text,
+    if (deltaJson != null) 'delta': deltaJson,
+    if (bg != null) 'bg': bg,
+    if (align != 'left') 'align': align,
+  };
+
+  static TableCellData? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final text = raw['text'];
+    if (text is! String) return null;
+    final delta = raw['delta'];
+    if (delta != null) {
+      if (delta is! String || delta.isEmpty) return null;
+      try {
+        final decoded = jsonDecode(delta);
+        if (decoded is! List || decoded.isEmpty) return null;
+        for (final op in decoded) {
+          if (op is! Map || op['insert'] is! String) return null;
+        }
+        final lastInsert = (decoded.last as Map)['insert'] as String;
+        if (!lastInsert.endsWith('\n')) return null;
+      } catch (_) {
+        return null;
+      }
+    }
+    final bg = raw['bg'];
+    if (bg != null && (bg is! String || !_isValidHexColor(bg))) return null;
+    final align = raw['align'];
+    if (align != null &&
+        align != 'left' &&
+        align != 'center' &&
+        align != 'right') {
+      return null;
+    }
+    return TableCellData(
+      text: text,
+      deltaJson: delta as String?,
+      bg: bg as String?,
+      align: (align as String?) ?? 'left',
+    );
+  }
+}
+
+/// Structured table payload for an inline `BlockEmbed` (`table`).
+class TableEmbedData {
+  const TableEmbedData({
+    required this.rows,
+    required this.cols,
+    required this.cells,
+    this.headingRow = true,
+    this.headingCol = false,
+  });
+
+  factory TableEmbedData.empty({
+    int rows = 3,
+    int cols = 3,
+    bool headingRow = true,
+    bool headingCol = false,
+  }) {
+    final safeRows = rows.clamp(kMinTableRows, kMaxTableRows);
+    final safeCols = cols.clamp(kMinTableCols, kMaxTableCols);
+    return TableEmbedData(
+      rows: safeRows,
+      cols: safeCols,
+      headingRow: headingRow,
+      headingCol: headingCol,
+      cells: List<List<TableCellData>>.generate(
+        safeRows,
+        (_) => List<TableCellData>.generate(
+          safeCols,
+          (_) => const TableCellData(),
+          growable: false,
+        ),
+        growable: false,
+      ),
+    );
+  }
+
+  final int rows;
+  final int cols;
+  final bool headingRow;
+  final bool headingCol;
+  final List<List<TableCellData>> cells;
+
+  TableCellData cellAt(int row, int col) => cells[row][col];
+
+  TableEmbedData updateCellText(int row, int col, String text) {
+    if (row < 0 || row >= rows || col < 0 || col >= cols) return this;
+    if (cells[row][col].text == text && cells[row][col].deltaJson == null) {
+      return this;
+    }
+    final nextCells = _cloneCells();
+    nextCells[row][col] = nextCells[row][col].copyWith(
+      text: text,
+      clearDeltaJson: true,
+    );
+    return _withCells(nextCells);
+  }
+
+  TableEmbedData updateCellContent(
+    int row,
+    int col, {
+    required String text,
+    String? deltaJson,
+  }) {
+    if (row < 0 || row >= rows || col < 0 || col >= cols) return this;
+    final current = cells[row][col];
+    if (current.text == text && current.deltaJson == deltaJson) return this;
+    final nextCells = _cloneCells();
+    nextCells[row][col] = deltaJson == null
+        ? current.copyWith(text: text, clearDeltaJson: true)
+        : current.copyWith(text: text, deltaJson: deltaJson);
+    return _withCells(nextCells);
+  }
+
+  TableEmbedData updateCellBg(int row, int col, String? bgHex) {
+    if (row < 0 || row >= rows || col < 0 || col >= cols) return this;
+    if (bgHex != null && !_isValidHexColor(bgHex)) return this;
+    final nextCells = _cloneCells();
+    nextCells[row][col] = bgHex == null
+        ? nextCells[row][col].copyWith(clearBg: true)
+        : nextCells[row][col].copyWith(bg: bgHex);
+    return _withCells(nextCells);
+  }
+
+  TableEmbedData updateCellAlign(int row, int col, String align) {
+    if (row < 0 || row >= rows || col < 0 || col >= cols) return this;
+    if (align != 'left' && align != 'center' && align != 'right') return this;
+    final nextCells = _cloneCells();
+    nextCells[row][col] = nextCells[row][col].copyWith(align: align);
+    return _withCells(nextCells);
+  }
+
+  TableEmbedData insertRow(int atIndex) {
+    if (rows >= kMaxTableRows) return this;
+    final idx = atIndex.clamp(0, rows);
+    final nextCells = _cloneCells();
+    nextCells.insert(
+      idx,
+      List<TableCellData>.generate(cols, (_) => const TableCellData()),
+    );
+    return TableEmbedData(
+      rows: rows + 1,
+      cols: cols,
+      headingRow: headingRow,
+      headingCol: headingCol,
+      cells: nextCells,
+    );
+  }
+
+  TableEmbedData deleteRow(int index) {
+    if (rows <= kMinTableRows || index < 0 || index >= rows) return this;
+    final nextCells = _cloneCells()..removeAt(index);
+    return TableEmbedData(
+      rows: rows - 1,
+      cols: cols,
+      headingRow: headingRow,
+      headingCol: headingCol,
+      cells: nextCells,
+    );
+  }
+
+  TableEmbedData insertColumn(int atIndex) {
+    if (cols >= kMaxTableCols) return this;
+    final idx = atIndex.clamp(0, cols);
+    final nextCells = _cloneCells();
+    for (final row in nextCells) {
+      row.insert(idx, const TableCellData());
+    }
+    return TableEmbedData(
+      rows: rows,
+      cols: cols + 1,
+      headingRow: headingRow,
+      headingCol: headingCol,
+      cells: nextCells,
+    );
+  }
+
+  TableEmbedData deleteColumn(int index) {
+    if (cols <= kMinTableCols || index < 0 || index >= cols) return this;
+    final nextCells = _cloneCells();
+    for (final row in nextCells) {
+      row.removeAt(index);
+    }
+    return TableEmbedData(
+      rows: rows,
+      cols: cols - 1,
+      headingRow: headingRow,
+      headingCol: headingCol,
+      cells: nextCells,
+    );
+  }
+
+  TableEmbedData toggleHeadingRow() => TableEmbedData(
+    rows: rows,
+    cols: cols,
+    headingRow: !headingRow,
+    headingCol: headingCol,
+    cells: cells,
+  );
+
+  TableEmbedData toggleHeadingCol() => TableEmbedData(
+    rows: rows,
+    cols: cols,
+    headingRow: headingRow,
+    headingCol: !headingCol,
+    cells: cells,
+  );
+
+  /// Extracts cell text separated by spaces/newlines so P4 search (`plain_folded`)
+  /// and note list previews include table content.
+  String extractPlainText() {
+    final buffer = StringBuffer();
+    for (var r = 0; r < cells.length; r++) {
+      final row = cells[r];
+      var wroteInRow = false;
+      for (var c = 0; c < row.length; c++) {
+        final t = row[c].text.trim();
+        if (t.isEmpty) continue;
+        if (wroteInRow) {
+          buffer.write(' ');
+        } else if (buffer.isNotEmpty) {
+          buffer.write('\n');
+        }
+        buffer.write(t);
+        wroteInRow = true;
+      }
+    }
+    return buffer.toString();
+  }
+
+  List<List<TableCellData>> _cloneCells() =>
+      cells.map((r) => List<TableCellData>.of(r)).toList();
+
+  TableEmbedData _withCells(List<List<TableCellData>> nextCells) =>
+      TableEmbedData(
+        rows: rows,
+        cols: cols,
+        headingRow: headingRow,
+        headingCol: headingCol,
+        cells: nextCells,
+      );
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'rows': rows,
+    'cols': cols,
+    'headingRow': headingRow,
+    'headingCol': headingCol,
+    'cells': cells.map((r) => r.map((c) => c.toJson()).toList()).toList(),
+  };
+
+  String toJsonString() => jsonEncode(toJson());
+
+  BlockEmbed toBlockEmbed() => BlockEmbed(NoteEmbedTypes.table, toJsonString());
+
+  static TableEmbedData? tryFromPayload(Object? raw) {
+    if (raw is! String || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final rowsNum = decoded['rows'];
+      final colsNum = decoded['cols'];
+      if (rowsNum is! num || rowsNum != rowsNum.toInt()) return null;
+      if (colsNum is! num || colsNum != colsNum.toInt()) return null;
+      final rows = rowsNum.toInt();
+      final cols = colsNum.toInt();
+      if (rows < kMinTableRows ||
+          rows > kMaxTableRows ||
+          cols < kMinTableCols ||
+          cols > kMaxTableCols) {
+        return null;
+      }
+      final headingRow = decoded['headingRow'];
+      final headingCol = decoded['headingCol'];
+      if (headingRow != null && headingRow is! bool) return null;
+      if (headingCol != null && headingCol is! bool) return null;
+
+      final rawCells = decoded['cells'];
+      if (rawCells is! List || rawCells.length != rows) return null;
+      final parsedCells = <List<TableCellData>>[];
+      for (final rawRow in rawCells) {
+        if (rawRow is! List || rawRow.length != cols) return null;
+        final parsedRow = <TableCellData>[];
+        for (final rawCell in rawRow) {
+          final cell = TableCellData.tryFromJson(rawCell);
+          if (cell == null) return null;
+          parsedRow.add(cell);
+        }
+        parsedCells.add(parsedRow);
+      }
+
+      return TableEmbedData(
+        rows: rows,
+        cols: cols,
+        headingRow: (headingRow as bool?) ?? true,
+        headingCol: (headingCol as bool?) ?? false,
+        cells: parsedCells,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}

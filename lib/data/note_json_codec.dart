@@ -4,6 +4,7 @@ import 'dart:convert';
 
 import 'package:flutter_quill/flutter_quill.dart';
 
+import '../domain/embeds.dart';
 import '../domain/note.dart';
 import '../domain/search_fold.dart';
 import '../domain/stroke.dart';
@@ -20,10 +21,31 @@ class NoteJsonCodec {
   static const int currentVersion = 1;
 
   /// Whitelist of Quill block/inline embed keys that have a registered
-  /// `EmbedBuilder` and validated schema in the current app version (BUG-37).
-  /// Empty in v1 (P4); P5 will register `image`, `audio`, and `table` here
-  /// alongside their `EmbedBuilder`s.
-  static const Set<String> supportedEmbedTypes = <String>{};
+  /// `EmbedBuilder` and validated schema in the current app version (BUG-37, P5).
+  static const Set<String> supportedEmbedTypes = NoteEmbedTypes.all;
+
+  static bool _isValidEmbedPayload(String embedKey, Object? payload) {
+    switch (embedKey) {
+      case NoteEmbedTypes.image:
+        return ImageEmbedData.tryFromPayload(payload) != null;
+      case NoteEmbedTypes.audio:
+        return AudioEmbedData.tryFromPayload(payload) != null;
+      case NoteEmbedTypes.table:
+        final table = TableEmbedData.tryFromPayload(payload);
+        if (table == null) return false;
+        for (final row in table.cells) {
+          for (final cell in row) {
+            if (cell.deltaJson != null &&
+                tryParseDeltaJson(cell.deltaJson!) == null) {
+              return false;
+            }
+          }
+        }
+        return true;
+      default:
+        return false;
+    }
+  }
 
   static const Set<String> _blockAttributeKeys = <String>{
     'header',
@@ -282,6 +304,9 @@ class NoteJsonCodec {
         // BUG-37: Reject embeds that have no registered EmbedBuilder in this
         // app version so QuillRawEditor never throws UnimplementedError.
         if (embedKey is! String || !supportedEmbedTypes.contains(embedKey)) {
+          return null;
+        }
+        if (!_isValidEmbedPayload(embedKey, insertVal[embedKey])) {
           return null;
         }
       } else {

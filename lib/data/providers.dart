@@ -1,8 +1,13 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../domain/note.dart';
+import 'attachment_storage.dart';
 import 'database/app_database.dart';
 import 'note_repository.dart';
+
+final attachmentStorageProvider = Provider<AttachmentStorage>((ref) {
+  return AttachmentStorage();
+});
 
 final appDatabaseProvider = Provider<AppDatabase>((ref) {
   final db = AppDatabase();

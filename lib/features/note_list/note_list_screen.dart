@@ -439,20 +439,25 @@ class _NoteListScreenState extends ConsumerState<NoteListScreen> {
       if (result is EditorDeletedResult) {
         final deleted = result.deletedNote;
         final repo = ref.read(noteRepositoryProvider);
+        final storage = ref.read(attachmentStorageProvider);
         final title = _localizedTitle(deleted, strings);
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            SnackBar(
-              content: Text(strings.deletedNoteMessage(title)),
-              action: SnackBarAction(
-                label: strings.undo,
-                onPressed: () {
-                  repo.restoreNote(deleted);
-                },
-              ),
+        final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
+        final controller = messenger.showSnackBar(
+          SnackBar(
+            content: Text(strings.deletedNoteMessage(title)),
+            action: SnackBarAction(
+              label: strings.undo,
+              onPressed: () {
+                repo.restoreNote(deleted);
+              },
             ),
-          );
+          ),
+        );
+        controller.closed.then((reason) {
+          if (reason != SnackBarClosedReason.action) {
+            storage.deleteNoteAttachments(deleted.id);
+          }
+        });
       }
       return;
     }
@@ -465,22 +470,27 @@ class _NoteListScreenState extends ConsumerState<NoteListScreen> {
     AppStrings strings,
   ) async {
     final repo = ref.read(noteRepositoryProvider);
+    final storage = ref.read(attachmentStorageProvider);
     await repo.deleteNote(note.id);
     if (!context.mounted) return;
     final title = _localizedTitle(note, strings);
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(strings.deletedNoteMessage(title)),
-          action: SnackBarAction(
-            label: strings.undo,
-            onPressed: () {
-              repo.restoreNote(note);
-            },
-          ),
+    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
+    final controller = messenger.showSnackBar(
+      SnackBar(
+        content: Text(strings.deletedNoteMessage(title)),
+        action: SnackBarAction(
+          label: strings.undo,
+          onPressed: () {
+            repo.restoreNote(note);
+          },
         ),
-      );
+      ),
+    );
+    controller.closed.then((reason) {
+      if (reason != SnackBarClosedReason.action) {
+        storage.deleteNoteAttachments(note.id);
+      }
+    });
   }
 }
 

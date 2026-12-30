@@ -18,7 +18,10 @@ enum _Picker { text, highlight, preset, size, alignment }
 /// Listens directly to [RichTextController] so cursor/format updates only
 /// rebuild this bar, never the whole editor.
 class BottomFormatBar extends StatefulWidget {
-  const BottomFormatBar({super.key, required this.controller});
+  const BottomFormatBar({
+    super.key,
+    required this.controller,
+  });
 
   final RichTextController controller;
 
