@@ -306,6 +306,29 @@ class UnifiedHistory extends ChangeNotifier {
         (editOffset <= prev && currentSelection.extentOffset >= editOffset);
   }
 
+  /// Applies a length-preserving [delta] (for example rewriting an embed's
+  /// payload in place) without creating an undo step and without marking the
+  /// document as edited by the user. Existing undo entries stay valid because
+  /// no offset moves.
+  void composeUnrecorded(Delta delta) {
+    _drainPendingDocumentChanges();
+    final quillHistory = quillController.document.history;
+    _applyingFromHistory = true;
+    quillHistory.ignoreChange = true;
+    try {
+      quillController.document.compose(delta, ChangeSource.local);
+      quillController.updateSelection(
+        quillController.selection,
+        ChangeSource.local,
+      );
+      _lastSelection = quillController.selection;
+    } finally {
+      quillHistory.ignoreChange = false;
+      quillHistory.lastRecorded = 0;
+      _applyingFromHistory = false;
+    }
+  }
+
   void commitStroke(Stroke stroke) {
     _drainPendingDocumentChanges();
     _strokes.add(stroke);

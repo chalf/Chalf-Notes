@@ -18,13 +18,23 @@ class TableSearchSource {
   final TableEmbedData table;
 }
 
+/// Describes a PDF embed's position and user-entered page text annotations for
+/// in-note search (BUG-99). Distinct from native PDF content text.
+class PdfTextSearchSource {
+  const PdfTextSearchSource({required this.embedOffset, required this.pdf});
+
+  final int embedOffset;
+  final PdfEmbedData pdf;
+}
+
 /// A single search hit inside a note.
 ///
 /// Supports pure title hits (`titleRange != null`), pure body hits
 /// (`bodyRange != null`), cross-boundary hits spanning the end of the title
 /// into the start of the body (`titleRange != null && bodyRange != null`),
-/// and table-cell hits (`isTableCell == true`) so in-note search matches the
-/// unified DB index 100% (R10, BUG-24, BUG-53).
+/// table-cell hits (`isTableCell == true`), and PDF page-text annotation hits
+/// (`isPdfText == true`) so in-note search matches the unified DB index 100%
+/// (R10, BUG-24, BUG-53, BUG-99).
 class NoteSearchHit {
   const NoteSearchHit({
     this.titleRange,
@@ -33,6 +43,10 @@ class NoteSearchHit {
     this.tableRow,
     this.tableCol,
     this.cellRange,
+    this.pdfEmbedOffset,
+    this.pdfPage,
+    this.pdfTextIndex,
+    this.pdfTextRange,
   });
 
   final TextRange? titleRange;
@@ -41,6 +55,10 @@ class NoteSearchHit {
   final int? tableRow;
   final int? tableCol;
   final TextRange? cellRange;
+  final int? pdfEmbedOffset;
+  final int? pdfPage;
+  final int? pdfTextIndex;
+  final TextRange? pdfTextRange;
 
   bool get hasTitle => titleRange != null && !titleRange!.isCollapsed;
   bool get hasBody => bodyRange != null && !bodyRange!.isCollapsed;
@@ -50,16 +68,24 @@ class NoteSearchHit {
       tableCol != null &&
       cellRange != null &&
       !cellRange!.isCollapsed;
+  bool get isPdfText =>
+      pdfEmbedOffset != null &&
+      pdfPage != null &&
+      pdfTextIndex != null &&
+      pdfTextRange != null &&
+      !pdfTextRange!.isCollapsed;
 
   int combinedStart(int titleLength) {
     if (titleRange != null) return titleRange!.start;
     if (isTableCell) return titleLength + 1 + tableEmbedOffset!;
+    if (isPdfText) return titleLength + 1 + pdfEmbedOffset!;
     return titleLength + 1 + (bodyRange?.start ?? 0);
   }
 
   int combinedEnd(int titleLength) {
     if (bodyRange != null) return titleLength + 1 + bodyRange!.end;
     if (isTableCell) return titleLength + 1 + tableEmbedOffset! + 1;
+    if (isPdfText) return titleLength + 1 + pdfEmbedOffset! + 1;
     return titleRange?.end ?? 0;
   }
 
@@ -71,7 +97,11 @@ class NoteSearchHit {
       other.tableEmbedOffset == tableEmbedOffset &&
       other.tableRow == tableRow &&
       other.tableCol == tableCol &&
-      other.cellRange == cellRange;
+      other.cellRange == cellRange &&
+      other.pdfEmbedOffset == pdfEmbedOffset &&
+      other.pdfPage == pdfPage &&
+      other.pdfTextIndex == pdfTextIndex &&
+      other.pdfTextRange == pdfTextRange;
 
   @override
   int get hashCode => Object.hash(
@@ -81,11 +111,15 @@ class NoteSearchHit {
     tableRow,
     tableCol,
     cellRange,
+    pdfEmbedOffset,
+    pdfPage,
+    pdfTextIndex,
+    pdfTextRange,
   );
 
   @override
   String toString() =>
-      'NoteSearchHit(title: $titleRange, body: $bodyRange, table: $tableEmbedOffset@$tableRow:$tableCol $cellRange)';
+      'NoteSearchHit(title: $titleRange, body: $bodyRange, table: $tableEmbedOffset@$tableRow:$tableCol $cellRange, pdf: $pdfEmbedOffset@p$pdfPage#$pdfTextIndex $pdfTextRange)';
 }
 
 class _FoldAndSearchInput {
@@ -179,6 +213,7 @@ class NoteSearchController extends ChangeNotifier {
   NoteSearchController({
     required this.readSnapshot,
     this.readTables,
+    this.readPdfTexts,
     this.debounceDuration = const Duration(milliseconds: 150),
     this.crossLines = true,
     this.isolateThresholdChars = defaultIsolateThresholdChars,
@@ -191,6 +226,11 @@ class NoteSearchController extends ChangeNotifier {
   /// so in-note search finds matches inside table cells in document order
   /// (BUG-53).
   final List<TableSearchSource> Function()? readTables;
+
+  /// Optional callback returning all PDF embeds and their document offsets so
+  /// in-note search finds matches inside user-entered PDF page-text overlays
+  /// (BUG-99).
+  final List<PdfTextSearchSource> Function()? readPdfTexts;
   final Duration debounceDuration;
   final bool crossLines;
   final int isolateThresholdChars;
@@ -217,6 +257,11 @@ class NoteSearchController extends ChangeNotifier {
   int _anchorStart = 0;
   int _anchorEnd = 0;
   bool _anchorDeleted = false;
+
+  // BUG-105: Every hit inside one table or PDF shares the embed's single
+  // character, so the combined range alone cannot tell them apart. Keep the
+  // active hit itself to restore the same cell or annotation after an edit.
+  NoteSearchHit? _anchorEmbedHit;
 
   // Cached FoldedText for the last folded document snapshot (PERF-5).
   String? _cachedTitle;
@@ -259,6 +304,7 @@ class NoteSearchController extends ChangeNotifier {
     _anchorStart = 0;
     _anchorEnd = 0;
     _anchorDeleted = false;
+    _anchorEmbedHit = null;
   }
 
   void _syncKnownSnapshot() {
@@ -343,6 +389,7 @@ class NoteSearchController extends ChangeNotifier {
       _anchorStart = hit.combinedStart(prevTitleLen);
       _anchorEnd = hit.combinedEnd(prevTitleLen);
       _anchorDeleted = _anchorEnd <= _anchorStart;
+      _anchorEmbedHit = (hit.isTableCell || hit.isPdfText) ? hit : null;
       _hasPreservedAnchor = true;
     }
   }
@@ -780,67 +827,126 @@ class NoteSearchController extends ChangeNotifier {
     }
   }
 
-  /// Searches all table cells and merges table hits with title/body hits in
-  /// exact document reading order without shifting body coordinates (BUG-53).
+  /// Searches all table cells and user-entered PDF page text annotations,
+  /// merging embed hits with title/body hits in exact document reading order
+  /// without shifting body coordinates (BUG-53, BUG-99).
   List<NoteSearchHit> _mergeTableHits({
     required int titleLength,
     required List<NoteSearchHit> baseHits,
     required String query,
   }) {
-    final tableReader = readTables;
-    if (tableReader == null) return baseHits;
-    final tables = tableReader();
-    if (tables.isEmpty) return baseHits;
+    final embedHits = <NoteSearchHit>[];
 
-    final tableHits = <NoteSearchHit>[];
-    for (final src in tables) {
-      final table = src.table;
-      for (var r = 0; r < table.rows; r++) {
-        for (var c = 0; c < table.cols; c++) {
-          final cellText = table.cellAt(r, c).effectiveText;
-          if (cellText.isEmpty) continue;
+    final tableReader = readTables;
+    if (tableReader != null) {
+      final tables = tableReader();
+      for (final src in tables) {
+        final table = src.table;
+        for (var r = 0; r < table.rows; r++) {
+          for (var c = 0; c < table.cols; c++) {
+            final cellText = table.cellAt(r, c).effectiveText;
+            if (cellText.isEmpty) continue;
+            final matches = SearchFold.findPhrase(
+              cellText,
+              query,
+              crossLines: crossLines,
+            );
+            for (final m in matches) {
+              embedHits.add(
+                NoteSearchHit(
+                  tableEmbedOffset: src.embedOffset,
+                  tableRow: r,
+                  tableCol: c,
+                  cellRange: TextRange(start: m.start, end: m.end),
+                ),
+              );
+            }
+          }
+        }
+      }
+    }
+
+    final pdfReader = readPdfTexts;
+    if (pdfReader != null) {
+      final pdfs = pdfReader();
+      for (final src in pdfs) {
+        final texts = src.pdf.texts;
+        if (texts.isEmpty) continue;
+        // Order hits by page, then y, then x, then original index for natural
+        // top-to-bottom reading order while preserving each annotation's index.
+        final indexed = List<(int, PdfPageText)>.generate(
+          texts.length,
+          (i) => (i, texts[i]),
+          growable: false,
+        )..sort((a, b) {
+            final pageCmp = a.$2.page.compareTo(b.$2.page);
+            if (pageCmp != 0) return pageCmp;
+            final yCmp = a.$2.y.compareTo(b.$2.y);
+            if (yCmp != 0) return yCmp;
+            final xCmp = a.$2.x.compareTo(b.$2.x);
+            if (xCmp != 0) return xCmp;
+            return a.$1.compareTo(b.$1);
+          });
+        for (final (textIdx, t) in indexed) {
+          if (t.text.isEmpty) continue;
           final matches = SearchFold.findPhrase(
-            cellText,
+            t.text,
             query,
             crossLines: crossLines,
           );
           for (final m in matches) {
-            tableHits.add(
+            embedHits.add(
               NoteSearchHit(
-                tableEmbedOffset: src.embedOffset,
-                tableRow: r,
-                tableCol: c,
-                cellRange: TextRange(start: m.start, end: m.end),
+                pdfEmbedOffset: src.embedOffset,
+                pdfPage: t.page,
+                pdfTextIndex: textIdx,
+                pdfTextRange: TextRange(start: m.start, end: m.end),
               ),
             );
           }
         }
       }
     }
-    if (tableHits.isEmpty) return baseHits;
-    if (baseHits.isEmpty) return tableHits;
 
-    // Merge both sorted lists in exact document order:
-    // combinedStart(titleLength) orders title -> body before table -> table
-    // cells (already ordered by embedOffset, row, col, cellStart) -> body after
-    // table.
+    if (embedHits.isEmpty) return baseHits;
+    // BUG-104: Order embed hits by document offset and keep the insertion
+    // order within one embed. Every hit of the same table or PDF shares one
+    // offset, and List.sort is not stable, so the original index is the
+    // tie-breaker that preserves table cell order and PDF page/y/x order.
+    final orderedEmbedHits =
+        List<(int, NoteSearchHit)>.generate(
+          embedHits.length,
+          (i) => (i, embedHits[i]),
+          growable: false,
+        )..sort((a, b) {
+          final posCmp = a.$2
+              .combinedStart(titleLength)
+              .compareTo(b.$2.combinedStart(titleLength));
+          if (posCmp != 0) return posCmp;
+          return a.$1.compareTo(b.$1);
+        });
+    embedHits
+      ..clear()
+      ..addAll(orderedEmbedHits.map((e) => e.$2));
+    if (baseHits.isEmpty) return embedHits;
+
     final merged = <NoteSearchHit>[];
     var bi = 0;
-    var ti = 0;
-    while (bi < baseHits.length && ti < tableHits.length) {
+    var ei = 0;
+    while (bi < baseHits.length && ei < embedHits.length) {
       final bPos = baseHits[bi].combinedStart(titleLength);
-      final tPos = tableHits[ti].combinedStart(titleLength);
-      if (bPos <= tPos) {
+      final ePos = embedHits[ei].combinedStart(titleLength);
+      if (bPos <= ePos) {
         merged.add(baseHits[bi++]);
       } else {
-        merged.add(tableHits[ti++]);
+        merged.add(embedHits[ei++]);
       }
     }
     while (bi < baseHits.length) {
       merged.add(baseHits[bi++]);
     }
-    while (ti < tableHits.length) {
-      merged.add(tableHits[ti++]);
+    while (ei < embedHits.length) {
+      merged.add(embedHits[ei++]);
     }
     return merged;
   }
@@ -893,12 +999,16 @@ class NoteSearchController extends ChangeNotifier {
     // 1. If the active match survived the edit, find the hit matching the
     // Delta-shifted [ _anchorStart, _anchorEnd ) range (BUG-32).
     if (!_anchorDeleted) {
+      final sameRange = <int>[];
       for (var i = 0; i < newHits.length; i++) {
         final s = newHits[i].combinedStart(newTitleLength);
         final e = newHits[i].combinedEnd(newTitleLength);
         if (s == _anchorStart && e == _anchorEnd) {
-          return i;
+          sameRange.add(i);
         }
+      }
+      if (sameRange.isNotEmpty) {
+        return _pickWithinEmbed(newHits, sameRange);
       }
       // Also check maximal overlap (e.g. internal whitespace inserted/deleted
       // inside a multi-word match).
@@ -939,6 +1049,50 @@ class NoteSearchController extends ChangeNotifier {
       }
     }
     return bestIndex;
+  }
+
+  /// BUG-105: Among hits that share the embed's combined range, returns the
+  /// same table cell or PDF annotation match as before the edit. If that
+  /// exact match is gone, picks the closest one inside the same embed by
+  /// reading order (row/column, or page/annotation), then by position.
+  int _pickWithinEmbed(List<NoteSearchHit> hits, List<int> candidates) {
+    final anchor = _anchorEmbedHit;
+    if (anchor == null || candidates.length == 1) return candidates.first;
+    for (final i in candidates) {
+      if (hits[i] == anchor) return i;
+    }
+    (int, int, int) key(NoteSearchHit h) {
+      if (h.isPdfText) {
+        return (h.pdfPage!, h.pdfTextIndex!, h.pdfTextRange!.start);
+      }
+      if (h.isTableCell) {
+        return (h.tableRow!, h.tableCol!, h.cellRange!.start);
+      }
+      return (0, 0, 0);
+    }
+
+    final target = key(anchor);
+    var best = candidates.first;
+    var bestDistance = (1 << 30, 1 << 30, 1 << 30);
+    for (final i in candidates) {
+      final k = key(hits[i]);
+      final distance = (
+        (k.$1 - target.$1).abs(),
+        (k.$2 - target.$2).abs(),
+        (k.$3 - target.$3).abs(),
+      );
+      final closer =
+          distance.$1 < bestDistance.$1 ||
+          (distance.$1 == bestDistance.$1 &&
+              (distance.$2 < bestDistance.$2 ||
+                  (distance.$2 == bestDistance.$2 &&
+                      distance.$3 < bestDistance.$3)));
+      if (closer) {
+        best = i;
+        bestDistance = distance;
+      }
+    }
+    return best;
   }
 
   @override

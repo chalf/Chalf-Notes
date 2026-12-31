@@ -9,7 +9,7 @@ import '../../app/app_settings.dart';
 import '../../app/l10n.dart';
 import '../../data/providers.dart';
 import '../../domain/note.dart';
-import '../editor/editor_screen.dart';
+import '../editor/editor_navigator.dart';
 
 class NoteListScreen extends ConsumerStatefulWidget {
   const NoteListScreen({super.key});
@@ -417,50 +417,15 @@ class _NoteListScreenState extends ConsumerState<NoteListScreen> {
     String? noteId,
     String? initialSearchQuery,
   }) async {
-    String? targetNoteId = noteId;
-    String? targetSearchQuery = initialSearchQuery;
-    while (context.mounted) {
-      final result = await Navigator.of(context).push<EditorCloseResult?>(
-        MaterialPageRoute<EditorCloseResult?>(
-          builder: (_) => EditorScreen(
-            noteId: targetNoteId,
-            initialSearchQuery: targetSearchQuery,
-          ),
-        ),
-      );
-      if (!context.mounted) return;
-      if (result is EditorOpenCopyResult) {
-        // BUG-44: Re-enter the same navigation loop for the newly created copy
-        // so deleting the copy returns EditorDeletedResult with Undo SnackBar.
-        targetNoteId = result.noteId;
-        targetSearchQuery = null;
-        continue;
-      }
-      if (result is EditorDeletedResult) {
-        final deleted = result.deletedNote;
-        final repo = ref.read(noteRepositoryProvider);
-        final storage = ref.read(attachmentStorageProvider);
-        final title = _localizedTitle(deleted, strings);
-        final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
-        final controller = messenger.showSnackBar(
-          SnackBar(
-            content: Text(strings.deletedNoteMessage(title)),
-            action: SnackBarAction(
-              label: strings.undo,
-              onPressed: () {
-                repo.restoreNote(deleted);
-              },
-            ),
-          ),
-        );
-        controller.closed.then((reason) {
-          if (reason != SnackBarClosedReason.action) {
-            storage.deleteNoteAttachments(deleted.id);
-          }
-        });
-      }
-      return;
-    }
+    await openEditorCoordinated(
+      navigator: Navigator.of(context),
+      messenger: ScaffoldMessenger.maybeOf(context),
+      repo: ref.read(noteRepositoryProvider),
+      storage: ref.read(attachmentStorageProvider),
+      strings: strings,
+      noteId: noteId,
+      initialSearchQuery: initialSearchQuery,
+    );
   }
 
   Future<void> _deleteNoteWithUndo(
@@ -477,6 +442,7 @@ class _NoteListScreenState extends ConsumerState<NoteListScreen> {
     final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
     final controller = messenger.showSnackBar(
       SnackBar(
+        persist: false,
         content: Text(strings.deletedNoteMessage(title)),
         action: SnackBarAction(
           label: strings.undo,

@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart';
+import 'package:flutter_quill/quill_delta.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -21,13 +22,18 @@ import 'editor_auto_saver.dart';
 import 'embeds/audio_embed_builder.dart';
 import 'embeds/image_embed_builder.dart';
 import 'embeds/media_actions.dart';
+import 'embeds/pdf_embed_builder.dart';
+import 'pdf/note_quill_controller.dart';
+import 'pdf/pdf_runs_controller.dart';
 import 'embeds/table_embed_builder.dart';
 import 'embeds/table_picker_dialog.dart';
 import 'history/unified_history.dart';
 import 'media/audio_player_adapter.dart';
 import 'media/media_clipboard.dart';
 import 'media/media_picker_service.dart';
+import 'media/pdf_metadata_service.dart';
 import 'media/system_clipboard_service.dart';
+import 'active_editor_registry.dart';
 import 'search/editor_search_bar.dart';
 import 'search/note_search_controller.dart';
 import 'search/search_highlight_layer.dart';
@@ -223,18 +229,98 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     return (active.tableRow!, active.tableCol!);
   }
 
+  List<PdfTextSearchSource> _readPdfTextSearchSources() {
+    final ops = _quillController.document.toDelta().toJson();
+    final sources = <PdfTextSearchSource>[];
+    var offset = 0;
+    for (final op in ops) {
+      final ins = op['insert'];
+      if (ins is String) {
+        offset += ins.length;
+      } else if (ins is Map) {
+        final rawPdf = ins[NoteEmbedTypes.pdf];
+        if (rawPdf != null) {
+          final pdf = PdfEmbedData.tryFromPayload(rawPdf);
+          if (pdf != null && pdf.texts.isNotEmpty) {
+            sources.add(PdfTextSearchSource(embedOffset: offset, pdf: pdf));
+          }
+        }
+        offset += 1;
+      }
+    }
+    return sources;
+  }
+
+  Map<int, List<PdfTextSearchHighlight>> _pdfSearchHighlightsFor(
+    int embedOffset,
+  ) {
+    if (!_searchController.isOpen || !_searchController.hasHits) {
+      return const <int, List<PdfTextSearchHighlight>>{};
+    }
+    final map = <int, List<PdfTextSearchHighlight>>{};
+    final hits = _searchController.hits;
+    final activeIdx = _searchController.currentIndex;
+    for (var i = 0; i < hits.length; i++) {
+      final h = hits[i];
+      if (!h.isPdfText || h.pdfEmbedOffset != embedOffset) continue;
+      map
+          .putIfAbsent(h.pdfTextIndex!, () => <PdfTextSearchHighlight>[])
+          .add(
+            PdfTextSearchHighlight(
+              start: h.pdfTextRange!.start,
+              end: h.pdfTextRange!.end,
+              isActive: i == activeIdx,
+            ),
+          );
+    }
+    return map;
+  }
+
+  int? _activePdfSearchTextFor(int embedOffset) {
+    final active = _searchController.activeHit;
+    if (active == null ||
+        !active.isPdfText ||
+        active.pdfEmbedOffset != embedOffset) {
+      return null;
+    }
+    return active.pdfTextIndex;
+  }
+
   final Set<VoidCallback> _tableFlushCallbacks = <VoidCallback>{};
+  // PDF pages are a fixed background behind the note body at the `top`
+  // stored in each anchor. Anchors without one are measured once and saved.
+  final PdfRunsController _pdfRuns = PdfRunsController();
+  final GlobalKey _bodyStackKey = GlobalKey();
+  bool _pdfMeasureScheduled = false;
+
+  void _schedulePdfRunsMeasure() {
+    if (_pdfMeasureScheduled) return;
+    _pdfMeasureScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pdfMeasureScheduled = false;
+      if (!mounted) return;
+      if (!_pdfRuns.hasUnplacedRuns) return;
+      final box = _bodyStackKey.currentContext?.findRenderObject();
+      if (box is RenderBox) _pdfRuns.measure(box);
+    });
+  }
+  String? _registeredActiveNoteId;
+  Object? _activeEditorToken;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     FocusManager.instance.addListener(_trackCellFocus);
+    _pdfRuns
+      ..addListener(_schedulePdfRunsMeasure)
+      ..onPlaceRun = _savePdfRunTop;
     _quillController = QuillController.basic();
     _searchController = NoteSearchController(
       readSnapshot: () =>
           (_titleController.text, _quillController.document.toPlainText()),
       readTables: _readTableSearchSources,
+      readPdfTexts: _readPdfTextSearchSources,
     );
     _searchController.addListener(_onSearchStateChanged);
     _searchFocusNode.addListener(_onSearchFocusChanged);
@@ -242,8 +328,19 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _loadInitialNote();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final id = _registeredActiveNoteId;
+    final token = _activeEditorToken;
+    final route = ModalRoute.of(context);
+    if (id != null && token != null && route != null) {
+      ActiveEditorRegistry.attachRoute(id, token, route);
+    }
+  }
+
   QuillController _createEditableQuillController(Document document) {
-    return QuillController(
+    return NoteQuillController(
       document: document,
       selection: const TextSelection.collapsed(offset: 0),
       config: QuillControllerConfig(
@@ -374,6 +471,22 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       quillController: _quillController,
       history: _history!,
     );
+    _activeEditorToken = ActiveEditorRegistry.register(
+      _noteId,
+      inserter: _insertExternalPdfIntoLiveEditor,
+      readSnapshot: _readLiveEditorSnapshot,
+      sessionKey: widget.key is GlobalKey ? widget.key as GlobalKey : null,
+    );
+    _registeredActiveNoteId = _noteId;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final id = _registeredActiveNoteId;
+      final token = _activeEditorToken;
+      final route = ModalRoute.of(context);
+      if (id != null && token != null && route != null) {
+        ActiveEditorRegistry.attachRoute(id, token, route);
+      }
+    });
 
     _autoSaver = EditorAutoSaver(
       repository: repo,
@@ -434,7 +547,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
   }
 
-  /// Media occupies one inline character. Only a table needs a separate line.
+  /// Media occupies one inline character. Tables and PDF paper use separate lines.
   /// Returns the document offset of the first inserted embed, or `null`.
   int? _insertEmbeds(
     List<BlockEmbed> embeds, {
@@ -484,15 +597,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       }
 
       for (final embed in embeds) {
-        final table = embed.type == NoteEmbedTypes.table;
-        if (table && offset > 0 && doc.toPlainText()[offset - 1] != '\n') {
+        final standalone =
+            embed.type == NoteEmbedTypes.table ||
+            embed.type == NoteEmbedTypes.pdf;
+        if (standalone && offset > 0 && doc.toPlainText()[offset - 1] != '\n') {
           insert('\n');
         }
         firstEmbedOffset ??= offset;
         insert(embed);
-        if (table) insert('\n');
+        if (standalone) insert('\n');
       }
     });
+    history.breakTextMerge();
     return firstEmbedOffset;
   }
 
@@ -842,6 +958,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             Icons.audiotrack_outlined,
             strings.insertAudio,
             _handleInsertAudio,
+          ),
+          item(
+            'insert_pdf_action',
+            Icons.picture_as_pdf_outlined,
+            strings.insertPdf,
+            _handleInsertPdf,
           ),
           item(
             'insert_table_action',
@@ -1631,6 +1753,271 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
   }
 
+  LiveEditorSnapshot? _readLiveEditorSnapshot() {
+    if (!mounted || _isLoading || _isDeleting || _isPopping) return null;
+    final plain = _quillController.document.toPlainText();
+    final firstLine = plain
+        .split('\n')
+        .map((line) => line.trim())
+        .firstWhere((line) => line.isNotEmpty, orElse: () => '');
+    return LiveEditorSnapshot(
+      title: _titleController.text.trim(),
+      firstLine: firstLine,
+      canAcceptExternalPdf:
+          !_hasUnreadableOfficialBody && !_hasUnreadableDraft,
+      hasDraftOrUnsaved:
+          _recoveredDraft ||
+          _saveStatus == SaveStatus.dirty ||
+          _saveStatus == SaveStatus.draftSaved,
+    );
+  }
+
+  bool _insertExternalPdfIntoLiveEditor(PdfEmbedData embed) {
+    // BUG-82: Never insert into an editor with unreadable official body or an
+    // unreadable draft.
+    if (!mounted ||
+        _isLoading ||
+        _isDeleting ||
+        _isPopping ||
+        _hasUnreadableOfficialBody ||
+        _hasUnreadableDraft) {
+      return false;
+    }
+    return _insertPdfAnchor(embed) != null;
+  }
+
+  /// Gap between existing content and a newly inserted PDF.
+  static const double _pdfInsertGap = 16;
+
+  /// Where a newly inserted PDF starts in the body: at the top of an empty
+  /// note, otherwise just below the last text, image, table or PDF. Like
+  /// Samsung Notes the PDF then stays there as a background; text typed above
+  /// it later does not push it down.
+  double _nextPdfTop() {
+    var top = 0.0;
+    final stackBox = _bodyStackKey.currentContext?.findRenderObject();
+    final editorState = _editorKey.currentState;
+    final contentOffset = _lastVisibleContentOffset();
+    if (contentOffset != null &&
+        stackBox is RenderBox &&
+        stackBox.attached &&
+        editorState != null) {
+      final renderEditor = editorState.renderEditor;
+      final child = renderEditor.childAtPosition(
+        TextPosition(offset: contentOffset),
+      );
+      if (child.attached && child.hasSize) {
+        final bottom = child.localToGlobal(
+          Offset(0, child.size.height),
+          ancestor: stackBox,
+        );
+        top = bottom.dy + _pdfInsertGap;
+      }
+    }
+    if (_pdfRuns.contentBottom > 0) {
+      top = math.max(top, _pdfRuns.contentBottom + _pdfInsertGap);
+    }
+    return math.max(0.0, top).roundToDouble();
+  }
+
+  /// Offset of the last character that is visible in the body (text that is
+  /// not whitespace, or any embed except an invisible PDF anchor).
+  int? _lastVisibleContentOffset() {
+    int? last;
+    var offset = 0;
+    for (final op in _quillController.document.toDelta().toList()) {
+      final data = op.data;
+      if (data is String) {
+        for (var i = data.length - 1; i >= 0; i--) {
+          if (data[i].trim().isNotEmpty) {
+            last = offset + i;
+            break;
+          }
+        }
+      } else if (data is Map && !data.containsKey(NoteEmbedTypes.pdf)) {
+        last = offset;
+      }
+      offset += op.length ?? 0;
+    }
+    return last;
+  }
+
+  /// Inserts [pdf] as an invisible anchor at the end of the document with a
+  /// fixed page position, as one Undo step. The caret does not move.
+  int? _insertPdfAnchor(PdfEmbedData pdf) {
+    final history = _history;
+    if (history == null ||
+        _hasUnreadableOfficialBody ||
+        _isDeleting ||
+        _isPopping) {
+      return null;
+    }
+    _flushPendingTableEdits();
+    final anchor = pdf.edited(top: _nextPdfTop());
+    final selection = _quillController.selection;
+    int? inserted;
+    history.breakTextMerge();
+    history.runTextGroup(() {
+      final doc = _quillController.document;
+      var at = math.max(0, doc.length - 1);
+      final previous = _quillController.skipRequestKeyboard;
+      _quillController.skipRequestKeyboard = true;
+      try {
+        if (at > 0 && doc.toPlainText()[at - 1] != '\n') {
+          _quillController.replaceText(at, 0, '\n', null, ignoreFocus: true);
+          at++;
+        }
+        _quillController.replaceText(
+          at,
+          0,
+          anchor.toBlockEmbed(),
+          null,
+          ignoreFocus: true,
+        );
+        inserted = at;
+        if (selection.isValid) {
+          _quillController.updateSelection(selection, ChangeSource.local);
+        }
+      } finally {
+        _quillController.skipRequestKeyboard = previous;
+      }
+    });
+    history.breakTextMerge();
+    return inserted;
+  }
+
+  /// Saves the measured position of a PDF that arrived without one (for
+  /// example inserted from the PDF reader while the note was closed). Not an
+  /// Undo step and not a user edit: the PDF simply stays where it first
+  /// appeared from now on.
+  void _savePdfRunTop(PdfRun run, double top) {
+    final history = _history;
+    if (!mounted || history == null || run.data.top != null) return;
+    var offset = 0;
+    for (final op in _quillController.document.toDelta().toList()) {
+      final data = op.data;
+      if (data is Map) {
+        final pdf = PdfEmbedData.tryFromPayload(data[NoteEmbedTypes.pdf]);
+        if (pdf != null && pdf.path == run.data.path && pdf.top == null) {
+          history.composeUnrecorded(
+            Delta()
+              ..retain(offset)
+              ..delete(1)
+              ..insert(<String, dynamic>{
+                NoteEmbedTypes.pdf: pdf.edited(top: top).toJsonString(),
+              }),
+          );
+          return;
+        }
+      }
+      offset += op.length ?? 0;
+    }
+  }
+
+  Future<void> _handleInsertPdf() async {
+    if (_isLoading || _isDeleting || _isPopping || _hasUnreadableOfficialBody) {
+      return;
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
+    // BUG-81: Capture target note, document mutation epoch, and selection
+    // before the first await and verify after every async step so Back,
+    // Delete, typing, or selection changes never leave orphan files behind.
+    final targetNoteId = _noteId;
+    final targetDocEpoch = _bodyMutationEpoch;
+    final targetSelection = _quillController.selection;
+    final storage = ref.read(attachmentStorageProvider);
+    final metadata = ref.read(pdfMetadataServiceProvider);
+    final createdRelativePaths = <String>[];
+    var committed = false;
+
+    bool isTargetStillValid() => _isPasteSnapshotStillValid(
+      targetNoteId: targetNoteId,
+      targetDocEpoch: targetDocEpoch,
+      targetSelection: targetSelection,
+    );
+
+    try {
+      final picker = ref.read(mediaPickerServiceProvider);
+      final picked = await picker.pickPdfFile();
+      if (picked == null || !isTargetStillValid()) return;
+
+      final stored = await storage.importFile(
+        noteId: targetNoteId,
+        sourcePath: picked.path,
+        kind: AttachmentKind.pdf,
+        originalFileName: picked.name,
+      );
+      createdRelativePaths.add(stored.relativePath);
+      if (!isTargetStillValid()) return;
+
+      final inspection = await metadata.inspectAndRenderThumbnail(
+        stored.absolutePath,
+      );
+      if (!mounted || !isTargetStillValid()) return;
+      if (inspection == null) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text(AppStrings.of(context).attachmentUnsupported)),
+          );
+        return;
+      }
+
+      String? thumbRel;
+      if (inspection.thumbnailPngBytes != null) {
+        thumbRel = await storage.savePdfThumbnailBytes(
+          noteId: targetNoteId,
+          pdfRelativePath: stored.relativePath,
+          pngBytes: inspection.thumbnailPngBytes!,
+        );
+        if (thumbRel != null) {
+          createdRelativePaths.add(thumbRel);
+        }
+      }
+
+      if (!isTargetStillValid()) return;
+      // BUG-94: The PDF starts below the existing content (or at the top of
+      // an empty note) so it never covers earlier text, and then stays there
+      // as a fixed background like in Samsung Notes.
+      final insertedOffset = _insertPdfAnchor(
+        PdfEmbedData(
+          path: stored.relativePath,
+          name: stored.fileName,
+          pageCount: inspection.pageCount,
+          sizeBytes: stored.sizeBytes,
+          thumbnailPath: thumbRel,
+          isPasswordProtected: inspection.isPasswordProtected,
+        ),
+      );
+      committed = insertedOffset != null;
+    } on AttachmentValidationException catch (e) {
+      if (!mounted) return;
+      final strings = AppStrings.of(context);
+      final msg = switch (e.code) {
+        AttachmentErrorCode.unsupportedFormat => strings.attachmentUnsupported,
+        AttachmentErrorCode.fileTooLarge => strings.attachmentTooLarge,
+        _ => strings.attachmentImportFailed,
+      };
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(msg)));
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text(AppStrings.of(context).attachmentImportFailed)),
+        );
+    } finally {
+      if (!committed && createdRelativePaths.isNotEmpty) {
+        await storage.deleteFilesAndPruneEmptyDir(
+          targetNoteId,
+          createdRelativePaths,
+        );
+      }
+    }
+  }
+
   Future<void> _handleInsertTable() async {
     if (_isLoading || _isDeleting || _hasUnreadableOfficialBody) return;
     final tableData = await showInsertTableDialog(context);
@@ -2369,6 +2756,13 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   @override
   void dispose() {
+    final registeredId = _registeredActiveNoteId;
+    final token = _activeEditorToken;
+    if (registeredId != null && token != null) {
+      ActiveEditorRegistry.unregister(registeredId, token);
+      _registeredActiveNoteId = null;
+      _activeEditorToken = null;
+    }
     FocusManager.instance.removeListener(_trackCellFocus);
     WidgetsBinding.instance.removeObserver(this);
     _searchDocChangesSub?.cancel();
@@ -2386,6 +2780,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _quillController.dispose();
     _bodyFocusNode.dispose();
     _pageScrollController.dispose();
+    _pdfRuns
+      ..removeListener(_schedulePdfRunsMeasure)
+      ..dispose();
     _editorInternalScrollController.dispose();
     super.dispose();
   }
@@ -2817,8 +3214,39 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                 height: 28,
                                 color: theme.colorScheme.outlineVariant,
                               ),
-                              Stack(
+                              // PDF pages are a fixed background behind the
+                              // body (like Samsung Notes): blank paper is blank
+                              // note space and P3 tap-to-type applies.
+                              PdfLayoutObserver(
+                                onLayout: _schedulePdfRunsMeasure,
+                                child: ListenableBuilder(
+                                  listenable: _pdfRuns,
+                                  builder: (context, child) => ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      minHeight: _pdfRuns.contentBottom > 0
+                                          ? _pdfRuns.contentBottom + 24
+                                          : 0,
+                                    ),
+                                    child: child,
+                                  ),
+                                  child: Stack(
+                                key: _bodyStackKey,
                                 children: [
+                                  Positioned.fill(
+                                    child: PdfRunsBackground(
+                                      controller: _pdfRuns,
+                                      storage: ref.read(
+                                        attachmentStorageProvider,
+                                      ),
+                                      scrollController: _pageScrollController,
+                                      searchHighlightsForPdf:
+                                          _pdfSearchHighlightsFor,
+                                      activeSearchTextForPdf:
+                                          _activePdfSearchTextFor,
+                                      searchNavigationEpoch:
+                                          _searchController.navigationEpoch,
+                                    ),
+                                  ),
                                   QuillEditor(
                                     controller: _quillController,
                                     focusNode: _bodyFocusNode,
@@ -2877,6 +3305,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                           ),
                                           onCopy: _copyMedia,
                                           onDeleteEmbed: _handleDeleteEmbedAt,
+                                        ),
+                                        NotePdfEmbedBuilder(
+                                          runsController: _pdfRuns,
                                         ),
                                         NoteTableEmbedBuilder(
                                           onUpdateTable: (offset, table) =>
@@ -3040,7 +3471,14 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                         ),
                                       ),
                                     ),
+                                  Positioned.fill(
+                                    child: PdfRunsActionsLayer(
+                                      controller: _pdfRuns,
+                                    ),
+                                  ),
                                 ],
+                              ),
+                                ),
                               ),
                             ],
                           ),

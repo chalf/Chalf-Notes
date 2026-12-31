@@ -431,6 +431,20 @@ class MediaPickerService {
     if (path == null || path.isEmpty) return null;
     return PickedMediaFile(path: path, name: picked.name);
   }
+
+  /// Picks a single PDF document using the system document picker (P5c).
+  Future<PickedMediaFile?> pickPdfFile() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const <String>['pdf'],
+      allowMultiple: false,
+    );
+    if (result == null || result.files.isEmpty) return null;
+    final picked = result.files.first;
+    final path = picked.path;
+    if (path == null || path.isEmpty) return null;
+    return PickedMediaFile(path: path, name: picked.name);
+  }
 }
 
 final mediaPickerServiceProvider = Provider<MediaPickerService>((ref) {

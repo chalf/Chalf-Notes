@@ -30,6 +30,8 @@ class NoteJsonCodec {
         return ImageEmbedData.tryFromPayload(payload) != null;
       case NoteEmbedTypes.audio:
         return AudioEmbedData.tryFromPayload(payload) != null;
+      case NoteEmbedTypes.pdf:
+        return PdfEmbedData.tryFromPayload(payload) != null;
       case NoteEmbedTypes.table:
         final table = TableEmbedData.tryFromPayload(payload);
         if (table == null) return false;

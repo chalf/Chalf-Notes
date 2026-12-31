@@ -152,6 +152,16 @@ class Note {
           final aud = AudioEmbedData.tryFromPayload(audRaw);
           if (aud != null) paths.add(aud.path);
         }
+        final pdfRaw = ins[NoteEmbedTypes.pdf];
+        if (pdfRaw != null) {
+          final pdf = PdfEmbedData.tryFromPayload(pdfRaw);
+          if (pdf != null) {
+            paths.add(pdf.path);
+            if (pdf.thumbnailPath != null) {
+              paths.add(pdf.thumbnailPath!);
+            }
+          }
+        }
       }
     } catch (_) {}
     return paths;
@@ -178,6 +188,17 @@ class Note {
             if (tableText.isNotEmpty) {
               buffer.write(TableEmbedData.searchCellSeparator);
               buffer.write(tableText);
+              buffer.write(TableEmbedData.searchCellSeparator);
+            }
+          }
+          final pdfRaw = ins[NoteEmbedTypes.pdf];
+          if (pdfRaw != null) {
+            final pdf = PdfEmbedData.tryFromPayload(pdfRaw);
+            if (pdf != null && pdf.texts.isNotEmpty) {
+              for (final t in pdf.texts) {
+                buffer.write(TableEmbedData.searchCellSeparator);
+                buffer.write(t.text);
+              }
               buffer.write(TableEmbedData.searchCellSeparator);
             }
           }

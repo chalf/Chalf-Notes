@@ -143,7 +143,59 @@ class AppStrings {
   String get insertImage => isVietnamese ? 'Ảnh từ thư viện' : 'Photo gallery';
   String get insertCamera => isVietnamese ? 'Chụp ảnh' : 'Camera';
   String get insertAudio => isVietnamese ? 'File âm thanh' : 'Audio file';
+  String get insertPdf => isVietnamese ? 'Chèn các trang PDF' : 'Insert PDF pages';
+  String get pdfPaperHint => isVietnamese ? 'Chạm để viết trên trang' : 'Tap to write on the page';
+  String get removePdfPaper => isVietnamese ? 'Xóa tất cả trang của PDF này?' : 'Remove all pages of this PDF?';
   String get insertTable => isVietnamese ? 'Bảng' : 'Table';
+  String get pdfOpenTooltip => isVietnamese ? 'Mở PDF' : 'Open PDF';
+  String pdfPagesLabel(int count) => isVietnamese
+      ? '$count trang'
+      : (count == 1 ? '1 page' : '$count pages');
+  String get pdfLockedBadge => isVietnamese ? 'Có mật khẩu' : 'Protected';
+  String get pdfPasswordTitle =>
+      isVietnamese ? 'PDF được bảo vệ' : 'Password-protected PDF';
+  String get pdfPasswordHint =>
+      isVietnamese ? 'Nhập mật khẩu để mở' : 'Enter password to open';
+  String get pdfWrongPassword => isVietnamese
+      ? 'Mật khẩu không đúng. Vui lòng thử lại.'
+      : 'Incorrect password. Please try again.';
+  String get pdfRetryAction => isVietnamese ? 'Thử lại' : 'Retry';
+  String get pdfUnlockAction => isVietnamese ? 'Mở khóa' : 'Unlock';
+  String get pdfSearchHint =>
+      isVietnamese ? 'Tìm trong PDF...' : 'Search in PDF...';
+  String get pdfGoToPageTitle =>
+      isVietnamese ? 'Đi tới trang' : 'Go to page';
+  String get pdfGoAction => isVietnamese ? 'Đi tới' : 'Go';
+  String get pdfNightFilterTooltip =>
+      isVietnamese ? 'Chế độ đọc ban đêm' : 'Night reading filter';
+  String get pdfSaveToNewNote =>
+      isVietnamese ? 'Lưu thành ghi chú' : 'Save as note';
+  String get pdfInsertIntoExistingNote => isVietnamese
+      ? 'Chèn vào ghi chú có sẵn'
+      : 'Insert into existing note';
+  String get pdfSelectNoteTitle =>
+      isVietnamese ? 'Chọn ghi chú để chèn PDF' : 'Choose a note';
+  String get pdfNoNotesAvailable => isVietnamese
+      ? 'Chưa có ghi chú nào khả dụng.'
+      : 'No notes available.';
+  String get pdfInsertedIntoNote => isVietnamese
+      ? 'Đã chèn PDF vào ghi chú'
+      : 'Inserted PDF into note';
+  String get pdfTargetNoteUnreadable => isVietnamese
+      ? 'Ghi chú ở chế độ chỉ đọc (không thể chèn)'
+      : 'Note is read-only (cannot insert)';
+  String get pdfTargetDraftUnreadable => isVietnamese
+      ? 'Có bản nháp chưa đọc được (không thể chèn)'
+      : 'Contains an unreadable draft (cannot insert)';
+  String get pdfSavedToNote => isVietnamese
+      ? 'Đã lưu PDF vào ghi chú mới'
+      : 'Saved PDF to a new note';
+  String get pdfLoadError => isVietnamese
+      ? 'Không thể mở tệp PDF này.'
+      : 'Unable to open this PDF file.';
+  String get pdfAlreadyOpen => isVietnamese
+      ? 'Tệp PDF này đang được mở.'
+      : 'This PDF file is already open.';
   String get attachmentMissing =>
       isVietnamese ? 'Không tìm thấy tệp đính kèm' : 'Attachment file not found';
   String get attachmentUnsupported => isVietnamese

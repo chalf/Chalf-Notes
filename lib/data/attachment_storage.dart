@@ -2,6 +2,7 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -11,7 +12,7 @@ import 'package:uuid/uuid.dart';
 
 import '../domain/embeds.dart';
 
-enum AttachmentKind { image, audio }
+enum AttachmentKind { image, audio, pdf }
 
 enum AttachmentErrorCode {
   fileNotFound,
@@ -80,11 +81,16 @@ class AttachmentStorage {
     'opus',
   };
 
+  static const Set<String> allowedPdfExtensions = <String>{'pdf'};
+
   /// 20 MB per image attachment.
   static const int maxImageBytes = 20 * 1024 * 1024;
 
   /// 50 MB per audio attachment.
   static const int maxAudioBytes = 50 * 1024 * 1024;
+
+  /// 100 MB per PDF document attachment.
+  static const int maxPdfBytes = 100 * 1024 * 1024;
 
   /// Upper bounds for decoded image dimensions to guard against decompression
   /// bombs (BUG-69).
@@ -116,59 +122,45 @@ class AttachmentStorage {
       );
     }
 
-    final src = File(sourcePath);
-    if (!src.existsSync()) {
-      throw AttachmentValidationException(
-        AttachmentErrorCode.fileNotFound,
-        'Attachment source not found: $sourcePath',
-      );
-    }
-
-    final stat = src.statSync();
-    if (stat.size <= 0) {
-      throw const AttachmentValidationException(
-        AttachmentErrorCode.emptyFile,
-        'Attachment file is empty.',
-      );
-    }
-
-    final maxBytes =
-        kind == AttachmentKind.image ? maxImageBytes : maxAudioBytes;
-    if (stat.size > maxBytes) {
-      throw AttachmentValidationException(
-        AttachmentErrorCode.fileTooLarge,
-        'Attachment exceeds limit (${stat.size} > $maxBytes bytes).',
-      );
-    }
-
-    final rawName = (originalFileName != null && originalFileName.trim().isNotEmpty)
+    final rawName =
+        (originalFileName != null && originalFileName.trim().isNotEmpty)
         ? originalFileName.trim()
         : p.basename(sourcePath);
     final ext = _extractExtension(rawName) ?? _extractExtension(sourcePath);
-    final allowed = kind == AttachmentKind.image
-        ? allowedImageExtensions
-        : allowedAudioExtensions;
-    if (ext == null || !allowed.contains(ext)) {
-      throw AttachmentValidationException(
-        AttachmentErrorCode.unsupportedFormat,
-        'Unsupported ${kind.name} format: ${ext ?? "(none)"}',
-      );
-    }
-
+    final allowed = switch (kind) {
+      AttachmentKind.image => allowedImageExtensions,
+      AttachmentKind.audio => allowedAudioExtensions,
+      AttachmentKind.pdf => allowedPdfExtensions,
+    };
+    final maxBytes = switch (kind) {
+      AttachmentKind.image => maxImageBytes,
+      AttachmentKind.audio => maxAudioBytes,
+      AttachmentKind.pdf => maxPdfBytes,
+    };
+    final isAllowedExt = ext != null && allowed.contains(ext);
     final root = await _rootDir();
-    final noteDir = Directory(p.join(root.path, 'attachments', safeNoteId));
-    if (!noteDir.existsSync()) {
-      noteDir.createSync(recursive: true);
-    }
+    final destDirPath = p.join(root.path, 'attachments', safeNoteId);
+    final fileNameOnDisk = '${_uuid.v4()}.${ext ?? 'bin'}';
+    final destPath = p.join(destDirPath, fileNameOnDisk);
 
-    final fileNameOnDisk = '${_uuid.v4()}.$ext';
-    final destPath = p.join(noteDir.path, fileNameOnDisk);
-    try {
-      await src.copy(destPath);
-    } catch (e) {
+    // Run stat, header validation, mkdir, and copy in a single background
+    // Isolate.run so the UI isolate never blocks on filesystem I/O (PERF-9).
+    final result = await Isolate.run(
+      () => _importFileInIsolate(
+        sourcePath: sourcePath,
+        destDirPath: destDirPath,
+        destPath: destPath,
+        maxBytes: maxBytes,
+        isAllowedExt: isAllowedExt,
+        kindName: kind.name,
+        extLabel: ext ?? '(none)',
+        checkPdfHeader: kind == AttachmentKind.pdf,
+      ),
+    );
+    if (result.errorCode != null) {
       throw AttachmentValidationException(
-        AttachmentErrorCode.ioError,
-        'Failed to copy attachment: $e',
+        result.errorCode!,
+        result.errorMessage ?? 'Attachment import failed.',
       );
     }
 
@@ -177,7 +169,7 @@ class AttachmentStorage {
       relativePath: relativePath,
       absolutePath: destPath,
       fileName: rawName,
-      sizeBytes: stat.size,
+      sizeBytes: result.sizeBytes,
     );
   }
 
@@ -208,8 +200,11 @@ class AttachmentStorage {
       );
     }
 
-    final maxBytes =
-        kind == AttachmentKind.image ? maxImageBytes : maxAudioBytes;
+    final maxBytes = switch (kind) {
+      AttachmentKind.image => maxImageBytes,
+      AttachmentKind.audio => maxAudioBytes,
+      AttachmentKind.pdf => maxPdfBytes,
+    };
     if (bytes.length > maxBytes) {
       throw AttachmentValidationException(
         AttachmentErrorCode.fileTooLarge,
@@ -217,9 +212,11 @@ class AttachmentStorage {
       );
     }
 
-    final allowed = kind == AttachmentKind.image
-        ? allowedImageExtensions
-        : allowedAudioExtensions;
+    final allowed = switch (kind) {
+      AttachmentKind.image => allowedImageExtensions,
+      AttachmentKind.audio => allowedAudioExtensions,
+      AttachmentKind.pdf => allowedPdfExtensions,
+    };
 
     final String? ext;
     if (kind == AttachmentKind.image) {
@@ -251,15 +248,15 @@ class AttachmentStorage {
     }
 
     final root = await _rootDir();
-    final noteDir = Directory(p.join(root.path, 'attachments', safeNoteId));
-    if (!noteDir.existsSync()) {
-      noteDir.createSync(recursive: true);
-    }
-
+    final destDirPath = p.join(root.path, 'attachments', safeNoteId);
     final fileNameOnDisk = '${_uuid.v4()}.$ext';
-    final destPath = p.join(noteDir.path, fileNameOnDisk);
+    final destPath = p.join(destDirPath, fileNameOnDisk);
     try {
-      await File(destPath).writeAsBytes(bytes, flush: true);
+      await Isolate.run(() {
+        final dir = Directory(destDirPath);
+        if (!dir.existsSync()) dir.createSync(recursive: true);
+        File(destPath).writeAsBytesSync(bytes, flush: true);
+      });
     } catch (e) {
       throw AttachmentValidationException(
         AttachmentErrorCode.ioError,
@@ -279,6 +276,36 @@ class AttachmentStorage {
       fileName: displayName,
       sizeBytes: bytes.length,
     );
+  }
+
+  /// Writes a cached static PNG thumbnail beside a stored PDF so scrolling the
+  /// editor never opens PDFium (P5c).
+  Future<String?> savePdfThumbnailBytes({
+    required String noteId,
+    required String pdfRelativePath,
+    required Uint8List pngBytes,
+  }) async {
+    final safeNoteId = _sanitizeNoteId(noteId);
+    if (safeNoteId == null ||
+        pngBytes.isEmpty ||
+        !isSafeAttachmentRelativePath(pdfRelativePath)) {
+      return null;
+    }
+    final root = await _rootDir();
+    final destDirPath = p.join(root.path, 'attachments', safeNoteId);
+    final baseName = p.basenameWithoutExtension(pdfRelativePath);
+    final thumbFileName = '${baseName}_thumb.png';
+    final destPath = p.join(destDirPath, thumbFileName);
+    try {
+      await Isolate.run(() {
+        final dir = Directory(destDirPath);
+        if (!dir.existsSync()) dir.createSync(recursive: true);
+        File(destPath).writeAsBytesSync(pngBytes, flush: true);
+      });
+      return 'attachments/$safeNoteId/$thumbFileName';
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Synchronously resolves a stored relative path when the root directory has
@@ -338,7 +365,7 @@ class AttachmentStorage {
             var stored = clonedBySource[img.path];
             if (stored == null) {
               final src = await resolveFile(img.path);
-              if (src == null || !src.existsSync()) {
+              if (src == null || !await src.exists()) {
                 throw AttachmentValidationException(
                   AttachmentErrorCode.fileNotFound,
                   'Source image missing for copy: ${img.path}',
@@ -370,7 +397,7 @@ class AttachmentStorage {
             var stored = clonedBySource[aud.path];
             if (stored == null) {
               final src = await resolveFile(aud.path);
-              if (src == null || !src.existsSync()) {
+              if (src == null || !await src.exists()) {
                 throw AttachmentValidationException(
                   AttachmentErrorCode.fileNotFound,
                   'Source audio missing for copy: ${aud.path}',
@@ -400,6 +427,53 @@ class AttachmentStorage {
           }
         }
 
+        final pdfRaw = ins[NoteEmbedTypes.pdf];
+        if (pdfRaw != null) {
+          final pdf = PdfEmbedData.tryFromPayload(pdfRaw);
+          if (pdf != null) {
+            var stored = clonedBySource[pdf.path];
+            if (stored == null) {
+              final src = await resolveFile(pdf.path);
+              if (src == null || !await src.exists()) {
+                throw AttachmentValidationException(
+                  AttachmentErrorCode.fileNotFound,
+                  'Source PDF missing for copy: ${pdf.path}',
+                );
+              }
+              stored = await importFile(
+                noteId: targetNoteId,
+                sourcePath: src.path,
+                kind: AttachmentKind.pdf,
+                originalFileName: pdf.name,
+              );
+              clonedBySource[pdf.path] = stored;
+            }
+            String? clonedThumb;
+            if (pdf.thumbnailPath != null) {
+              final thumbSrc = await resolveFile(pdf.thumbnailPath!);
+              if (thumbSrc != null && await thumbSrc.exists()) {
+                clonedThumb = await savePdfThumbnailBytes(
+                  noteId: targetNoteId,
+                  pdfRelativePath: stored.relativePath,
+                  pngBytes: await thumbSrc.readAsBytes(),
+                );
+              }
+            }
+            final updatedPdf = pdf.edited(
+              newPath: stored.relativePath,
+              newThumbnailPath: clonedThumb,
+              clearThumbnail: clonedThumb == null,
+            );
+            final nextOp = Map<String, dynamic>.from(op);
+            nextOp['insert'] = <String, dynamic>{
+              NoteEmbedTypes.pdf: updatedPdf.toJsonString(),
+            };
+            rewritten.add(nextOp);
+            changed = true;
+            continue;
+          }
+        }
+
         rewritten.add(op);
       }
     } catch (_) {
@@ -419,32 +493,57 @@ class AttachmentStorage {
     final safeNoteId = _sanitizeNoteId(noteId);
     if (safeNoteId == null) return 0;
     final root = await _rootDir();
-    final noteDir = Directory(p.join(root.path, 'attachments', safeNoteId));
-    if (!noteDir.existsSync()) return 0;
-
-    var removed = 0;
-    final entries = noteDir.listSync();
-    for (final entity in entries) {
-      if (entity is! File) continue;
-      final rel = 'attachments/$safeNoteId/${p.basename(entity.path)}';
-      if (!keepRelativePaths.contains(rel)) {
-        try {
-          await entity.delete();
-          removed++;
-        } on FileSystemException {
-          // Ignore already-deleted files.
+    final noteDirPath = p.join(root.path, 'attachments', safeNoteId);
+    final keep = Set<String>.from(keepRelativePaths);
+    return Isolate.run(() {
+      final noteDir = Directory(noteDirPath);
+      if (!noteDir.existsSync()) return 0;
+      var removed = 0;
+      for (final entity in noteDir.listSync()) {
+        if (entity is! File) continue;
+        final rel = 'attachments/$safeNoteId/${p.basename(entity.path)}';
+        if (!keep.contains(rel)) {
+          try {
+            entity.deleteSync();
+            removed++;
+          } on FileSystemException {
+            // Ignore already-deleted files.
+          }
         }
       }
-    }
-
-    if (noteDir.existsSync() && noteDir.listSync().isEmpty) {
-      try {
-        await noteDir.delete();
-      } on FileSystemException {
-        // Ignore concurrent deletion.
+      if (noteDir.existsSync() && noteDir.listSync().isEmpty) {
+        try {
+          noteDir.deleteSync();
+        } on FileSystemException {
+          // Ignore concurrent deletion.
+        }
       }
+      return removed;
+    });
+  }
+
+  /// Deletes specific [relativePaths] created by an aborted operation and
+  /// removes `attachments/<noteId>` if no files remain (BUG-81).
+  Future<void> deleteFilesAndPruneEmptyDir(
+    String noteId,
+    Iterable<String> relativePaths,
+  ) async {
+    for (final rel in relativePaths) {
+      try {
+        await deleteFile(rel);
+      } catch (_) {}
     }
-    return removed;
+    final safeNoteId = _sanitizeNoteId(noteId);
+    if (safeNoteId == null) return;
+    final root = await _rootDir();
+    final noteDir = Directory(p.join(root.path, 'attachments', safeNoteId));
+    try {
+      if (await noteDir.exists() && (await noteDir.list().toList()).isEmpty) {
+        await noteDir.delete();
+      }
+    } on FileSystemException {
+      // Ignore concurrent deletion.
+    }
   }
 
   /// Deletes the entire attachment directory for [noteId] (if present).
@@ -544,6 +643,7 @@ class AttachmentStorage {
   static String? _extensionFromMime(String? mimeType) {
     final normalized = mimeType?.trim().toLowerCase();
     return switch (normalized) {
+      'application/pdf' => 'pdf',
       'image/png' => 'png',
       'image/jpeg' || 'image/jpg' => 'jpg',
       'image/webp' => 'webp',
@@ -655,5 +755,96 @@ class AttachmentStorage {
       descriptor?.dispose();
       buffer?.dispose();
     }
+  }
+}
+
+class _ImportFileIsolateResult {
+  const _ImportFileIsolateResult({
+    this.sizeBytes = 0,
+    this.errorCode,
+    this.errorMessage,
+  });
+
+  final int sizeBytes;
+  final AttachmentErrorCode? errorCode;
+  final String? errorMessage;
+}
+
+_ImportFileIsolateResult _importFileInIsolate({
+  required String sourcePath,
+  required String destDirPath,
+  required String destPath,
+  required int maxBytes,
+  required bool isAllowedExt,
+  required String kindName,
+  required String extLabel,
+  required bool checkPdfHeader,
+}) {
+  final src = File(sourcePath);
+  if (!src.existsSync()) {
+    return _ImportFileIsolateResult(
+      errorCode: AttachmentErrorCode.fileNotFound,
+      errorMessage: 'Attachment source not found: $sourcePath',
+    );
+  }
+  final stat = src.statSync();
+  if (stat.size <= 0) {
+    return const _ImportFileIsolateResult(
+      errorCode: AttachmentErrorCode.emptyFile,
+      errorMessage: 'Attachment file is empty.',
+    );
+  }
+  if (stat.size > maxBytes) {
+    return _ImportFileIsolateResult(
+      errorCode: AttachmentErrorCode.fileTooLarge,
+      errorMessage: 'Attachment exceeds limit (${stat.size} > $maxBytes bytes).',
+    );
+  }
+  if (!isAllowedExt) {
+    return _ImportFileIsolateResult(
+      errorCode: AttachmentErrorCode.unsupportedFormat,
+      errorMessage: 'Unsupported $kindName format: $extLabel',
+    );
+  }
+  if (checkPdfHeader) {
+    RandomAccessFile? raf;
+    var hasHeader = false;
+    try {
+      raf = src.openSync(mode: FileMode.read);
+      final header = raf.readSync(1024);
+      if (header.length >= 5) {
+        for (var i = 0; i <= header.length - 5; i++) {
+          if (header[i] == 0x25 &&
+              header[i + 1] == 0x50 &&
+              header[i + 2] == 0x44 &&
+              header[i + 3] == 0x46 &&
+              header[i + 4] == 0x2D) {
+            hasHeader = true;
+            break;
+          }
+        }
+      }
+    } catch (_) {
+      hasHeader = false;
+    } finally {
+      raf?.closeSync();
+    }
+    if (!hasHeader) {
+      return const _ImportFileIsolateResult(
+        errorCode: AttachmentErrorCode.unsupportedFormat,
+        errorMessage: 'File does not have a valid %PDF- header.',
+      );
+    }
+  }
+  try {
+    final dir = Directory(destDirPath);
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    src.copySync(destPath);
+    return _ImportFileIsolateResult(sizeBytes: stat.size);
+  } catch (e) {
+    return _ImportFileIsolateResult(
+      errorCode: AttachmentErrorCode.ioError,
+      errorMessage: 'Failed to copy attachment: $e',
+    );
   }
 }

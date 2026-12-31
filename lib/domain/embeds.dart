@@ -19,8 +19,9 @@ class NoteEmbedTypes {
   static const String image = 'image';
   static const String audio = 'audio';
   static const String table = 'table';
+  static const String pdf = 'pdf';
 
-  static const Set<String> all = <String>{image, audio, table};
+  static const Set<String> all = <String>{image, audio, table, pdf};
 }
 
 /// Validates that an attachment [path] stored inside Delta JSON is a safe
@@ -188,6 +189,182 @@ class AudioEmbedData {
         name: name,
         durationMs: (durationMs as num?)?.toInt() ?? 0,
         sizeBytes: (sizeBytes as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Editable text relative to the displayed (rotated) source page.
+/// Coordinates and type size scale with the paper, independently of the device.
+class PdfPageText {
+  const PdfPageText({required this.page,required this.x,required this.y,required this.text,required this.font});
+  final int page;
+  final double x,y,font;
+  final String text;
+
+  Map<String,dynamic> toJson()=>{'page':page,'x':x,'y':y,'font':font,'text':text};
+
+  static PdfPageText? parse(Object? value){
+    if(value is! Map) return null;
+    final page=value['page'], x=value['x'], y=value['y'], font=value['font'], text=value['text'];
+    if (page is! int ||
+        page < 1 ||
+        x is! num ||
+        !x.isFinite ||
+        x < 0 ||
+        x >= 1 ||
+        y is! num ||
+        !y.isFinite ||
+        y < 0 ||
+        y >= 1 ||
+        font is! num ||
+        !font.isFinite ||
+        font <= 0 ||
+        font > 1 ||
+        text is! String ||
+        text.isEmpty) {
+      return null;
+    }
+    return PdfPageText(page:page,x:x.toDouble(),y:y.toDouble(),font:font.toDouble(),text:text);
+  }
+}
+
+/// A continuous run of note pages sharing one local PDF background.
+/// The existing wire key and optional thumbnail keep older notes readable.
+class PdfEmbedData {
+  const PdfEmbedData({
+    required this.path,
+    required this.name,
+    this.pageCount = 0,
+    this.sizeBytes = 0,
+    this.lastPageIndex = 1,
+    this.thumbnailPath,
+    this.isPasswordProtected = false,
+    this.texts = const [],
+    this.top,
+  });
+
+  final String path;
+  final String name;
+  final int pageCount;
+  final int sizeBytes;
+
+  /// 1-based page number remembered from the user's last reading session.
+  final int lastPageIndex;
+  final String? thumbnailPath;
+  final bool isPasswordProtected;
+  final List<PdfPageText> texts;
+
+  /// Fixed position of the first page, in logical pixels from the top of the
+  /// note body. Pages are a background like paper: typing above them never
+  /// moves them. Null for anchors written without a layout (for example a PDF
+  /// added from the reader to a closed note); the editor places those once.
+  final double? top;
+
+  PdfEmbedData edited({
+    String? newPath,
+    String? newThumbnailPath,
+    bool clearThumbnail = false,
+    int? pageCount,
+    int? lastPageIndex,
+    bool? isPasswordProtected,
+    List<PdfPageText>? texts,
+    double? top,
+  }) {
+    return PdfEmbedData(
+      top: top ?? this.top,
+      path: newPath ?? path,
+      texts: texts ?? this.texts,
+      name: name,
+      pageCount: pageCount ?? this.pageCount,
+      sizeBytes: sizeBytes,
+      lastPageIndex: lastPageIndex ?? this.lastPageIndex,
+      thumbnailPath: clearThumbnail
+          ? null
+          : (newThumbnailPath ?? thumbnailPath),
+      isPasswordProtected: isPasswordProtected ?? this.isPasswordProtected,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'path': path,
+    'name': name,
+    if (pageCount > 0) 'pageCount': pageCount,
+    if (sizeBytes > 0) 'sizeBytes': sizeBytes,
+    if (lastPageIndex > 1) 'lastPageIndex': lastPageIndex,
+    if (thumbnailPath != null) 'thumbnailPath': thumbnailPath,
+    if (isPasswordProtected) 'isPasswordProtected': true,
+    if(texts.isNotEmpty) 'pageTexts': texts.map((t)=>t.toJson()).toList(),
+    if (top != null) 'top': top,
+  };
+
+  String toJsonString() => jsonEncode(toJson());
+
+  BlockEmbed toBlockEmbed() => BlockEmbed(NoteEmbedTypes.pdf, toJsonString());
+
+  static PdfEmbedData? tryFromPayload(Object? raw) {
+    if (raw is! String || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final path = decoded['path'];
+      if (path is! String || !isSafeAttachmentRelativePath(path)) return null;
+      final name = decoded['name'];
+      if (name is! String || name.isEmpty) return null;
+
+      final pageCount = decoded['pageCount'];
+      if (pageCount != null &&
+          (pageCount is! num ||
+              pageCount != pageCount.toInt() ||
+              pageCount < 0)) {
+        return null;
+      }
+      final sizeBytes = decoded['sizeBytes'];
+      if (sizeBytes != null &&
+          (sizeBytes is! num ||
+              sizeBytes != sizeBytes.toInt() ||
+              sizeBytes < 0)) {
+        return null;
+      }
+      final lastPageIndex = decoded['lastPageIndex'];
+      if (lastPageIndex != null &&
+          (lastPageIndex is! num ||
+              lastPageIndex != lastPageIndex.toInt() ||
+              lastPageIndex < 1)) {
+        return null;
+      }
+      final thumb = decoded['thumbnailPath'];
+      if (thumb != null &&
+          (thumb is! String || !isSafeAttachmentRelativePath(thumb))) {
+        return null;
+      }
+      final locked = decoded['isPasswordProtected'];
+      if (locked != null && locked is! bool) return null;
+      final top = decoded['top'];
+      if (top != null && (top is! num || !top.isFinite || top < 0)) {
+        return null;
+      }
+
+      final texts=<PdfPageText>[];
+      final rawTexts=decoded['pageTexts'] ?? const [];
+      if(rawTexts is! List) return null;
+      for(final rawText in rawTexts){
+        final text=PdfPageText.parse(rawText);
+        if(text==null || (pageCount is num && pageCount>0 && text.page>pageCount)) return null;
+        texts.add(text);
+      }
+      return PdfEmbedData(
+        top: (top as num?)?.toDouble(),
+        texts: List.unmodifiable(texts),
+        path: path,
+        name: name,
+        pageCount: (pageCount as num?)?.toInt() ?? 0,
+        sizeBytes: (sizeBytes as num?)?.toInt() ?? 0,
+        lastPageIndex: (lastPageIndex as num?)?.toInt() ?? 1,
+        thumbnailPath: thumb as String?,
+        isPasswordProtected: (locked as bool?) ?? false,
       );
     } catch (_) {
       return null;
