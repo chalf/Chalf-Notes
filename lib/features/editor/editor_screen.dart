@@ -841,6 +841,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
       switch (result.status) {
         case SystemClipboardImageStatus.none:
+          final controller = _quillController;
+          final hasCopy =
+              controller is NoteQuillController && controller.hasCopiedText;
+          final text = hasCopy
+              ? (await Clipboard.getData(Clipboard.kTextPlain))?.text
+              : null;
           if (!_isPasteSnapshotStillValid(
             targetNoteId: targetNoteId,
             targetDocEpoch: targetDocEpoch,
@@ -848,7 +854,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           )) {
             return true;
           }
-          return false;
+          return hasCopy && controller.pasteCopiedText(text);
         case SystemClipboardImageStatus.tooLarge:
           _showClipboardError(AppStrings.of(context).attachmentTooLarge);
           return true;
@@ -3455,6 +3461,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                         _editorInternalScrollController,
                                     config: QuillEditorConfig(
                                       editorKey: _editorKey,
+                                      onSingleLongTapStart: (_, _) {
+                                        // An empty note has no word to select.
+                                        // Get focus before Quill opens its menu
+                                        // on release, without selecting a word.
+                                        if (!_hasUnreadableOfficialBody &&
+                                            _quillController.document.isEmpty()) {
+                                          _bodyFocusNode.requestFocus();
+                                          return true;
+                                        }
+                                        return false;
+                                      },
                                       showCursor: !_cellFocused,
                                       scrollable: false,
                                       placeholder: strings.bodyHint,
@@ -3756,9 +3773,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 }
 
-/// Ensures the selection context menu includes the standard Paste action when
-/// the system clipboard contains an image without plain text (since Flutter's
-/// default [ClipboardStatusNotifier] only checks for plain-text strings).
+/// Refreshes the Paste action for text and image-only clipboard entries.
 class _EditorContextMenu extends StatefulWidget {
   const _EditorContextMenu({
     required this.rawEditorState,
@@ -3773,19 +3788,22 @@ class _EditorContextMenu extends StatefulWidget {
 }
 
 class _EditorContextMenuState extends State<_EditorContextMenu> {
-  bool _hasClipboardImage = false;
+  bool _canPaste = false;
 
   @override
   void initState() {
     super.initState();
-    _checkClipboardImage();
+    _checkClipboard();
   }
 
-  Future<void> _checkClipboardImage() async {
+  Future<void> _checkClipboard() async {
     if (!widget.rawEditorState.pasteEnabled) return;
-    final hasImage = await widget.clipboardService.hasClipboardImage();
-    if (mounted && hasImage != _hasClipboardImage) {
-      setState(() => _hasClipboardImage = hasImage);
+    // On a newly opened note the first toolbar build can precede Quill's
+    // clipboard status update. Refresh this overlay when the result arrives.
+    final available = await Clipboard.hasStrings() ||
+        await widget.clipboardService.hasClipboardImage();
+    if (mounted && available != _canPaste) {
+      setState(() => _canPaste = available);
     }
   }
 
@@ -3796,7 +3814,7 @@ class _EditorContextMenuState extends State<_EditorContextMenu> {
     final hasPaste = items.any(
       (item) => item.type == ContextMenuButtonType.paste,
     );
-    if (!hasPaste && _hasClipboardImage && raw.pasteEnabled) {
+    if (!hasPaste && _canPaste && raw.pasteEnabled) {
       final pasteItem = ContextMenuButtonItem(
         type: ContextMenuButtonType.paste,
         onPressed: () {

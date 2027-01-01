@@ -125,6 +125,160 @@ class NoteQuillController extends QuillController {
     }
   }
 
+  // Keep the complete selection together across editor lifetimes. Quill
+  // stores the final paragraph style on the (usually unselected) newline.
+  static ({String text, Delta content, Map<String, dynamic> paragraph})?
+      _copiedText;
+
+  @override
+  bool clipboardSelection(bool copy) {
+    final range = selection;
+    if (!range.isValid || range.isCollapsed || (!copy && readOnly)) {
+      return false;
+    }
+    // Capture before a cut removes the source paragraph.
+    final text = document.toPlainText();
+    final end = text.indexOf('\n', range.end - 1);
+    final attributes = end < 0
+        ? null
+        : document.toDelta().slice(end, end + 1).first.attributes;
+    // ignore: experimental_member_use
+    if (!super.clipboardSelection(copy)) return false;
+    _copiedText = pasteDelta.toList().every((op) => op.data is String)
+        ? (
+            text: pastePlainText,
+            content: pasteDelta,
+            paragraph: attributes ?? const {},
+          )
+        : null;
+    return true;
+  }
+
+  bool get hasCopiedText => _copiedText != null;
+
+  /// An empty line has no text of its own, so its inline format is only what
+  /// the user picked for it (the toggled style, which Quill also fills when
+  /// Enter splits a formatted line). Quill instead borrows the inline format
+  /// of the nearest text above, across any number of empty lines: after
+  /// formatting one word, every empty line below it would type in that
+  /// format while the lines above it type plain. Samsung Notes types plain
+  /// there.
+  @override
+  Style getSelectionStyle() {
+    final range = selection;
+    if (!range.isValid ||
+        !range.isCollapsed ||
+        !_isEmptyLineAt(range.start)) {
+      return super.getSelectionStyle();
+    }
+    final own = document.collectStyle(range.start, 0);
+    return own
+        .removeAll(own.values.where((a) => a.isInline).toSet())
+        .mergeAll(toggledStyle);
+  }
+
+  /// Whether [index] is the only caret position of an empty text line.
+  bool _isEmptyLineAt(int index) {
+    if (index < 0 || index >= document.length) return false;
+    final res = document.queryChild(index);
+    final node = res.node;
+    return node is Line && res.offset == 0 && node.length == 1;
+  }
+
+  /// Typing or Enter on an empty line, without Quill's borrowed format (see
+  /// [getSelectionStyle]). One notification, so it stays one history step.
+  void _typeOnEmptyLine(
+    int index,
+    String data,
+    TextSelection? textSelection, {
+    required bool ignoreFocus,
+    required bool shouldNotifyListeners,
+  }) {
+    final picked = Style.attr({
+      for (final a in toggledStyle.values)
+        if (a.isInline) a.key: a,
+    });
+    super.replaceText(
+      index,
+      0,
+      data,
+      textSelection,
+      ignoreFocus: ignoreFocus,
+      // ignore: experimental_member_use
+      shouldNotifyListeners: false,
+    );
+    if (data == '\n') {
+      // Quill refills the toggled style from the text above the new line.
+      // Restore silently so only the notification below observes the edit.
+      toggledStyle = picked;
+    } else {
+      final got = document.collectStyle(index, data.length);
+      final borrowed = <String, dynamic>{
+        for (final a in got.values)
+          if (a.isInline && !picked.containsKey(a.key)) a.key: null,
+      };
+      if (borrowed.isNotEmpty) {
+        document.compose(
+          Delta()
+            ..retain(index)
+            ..retain(data.length, borrowed),
+          ChangeSource.local,
+        );
+      }
+    }
+    if (shouldNotifyListeners) {
+      ignoreFocusOnTextChange = ignoreFocus;
+      notifyListeners();
+      ignoreFocusOnTextChange = false;
+    }
+  }
+
+  /// Called only for an explicit Paste, never for ordinary IME typing.
+  bool pasteCopiedText(String? clipboardText) {
+    final clip = _copiedText;
+    if (clip == null || readOnly || !selection.isValid) return false;
+    if (clipboardText == null ||
+        clipboardText.replaceAll('\r\n', '\n') != clip.text) {
+      return false;
+    }
+    final copied = clip.content;
+    final paragraph = clip.paragraph;
+    final index = selection.start;
+    final end = selection.end;
+    final len = end - index;
+    final text = document.toPlainText();
+    // Keep the normal embed protection path for selections spanning attachments.
+    if (len > 0 &&
+        text
+            .substring(index, end)
+            .contains(Embed.kObjectReplacementCharacter)) {
+      return false;
+    }
+    final change = (Delta()..retain(index)).concat(copied)..delete(len);
+    final last = copied.last.data! as String;
+    if (!last.endsWith('\n')) {
+      final newline = text.indexOf('\n', end);
+      if (newline < 0) return false;
+      // A body fragment pasted into a heading should not demote existing
+      // text. An explicit copied heading applies to the whole target line.
+      final replacesLine =
+          (index == 0 || text[index - 1] == '\n') && end == newline;
+      if (paragraph.isNotEmpty || replacesLine || clip.text.contains('\n')) {
+        final current = document.toDelta().slice(newline, newline + 1).first;
+        final diff = Delta.diffAttributes(current.attributes, paragraph);
+        if (diff != null) {
+          change
+            ..retain(newline - end)
+            ..retain(1, diff);
+        }
+      }
+    }
+    // One edit also prevents pending inline styles at the destination from
+    // overriding the first character of the pasted text.
+    _composeWithCaret(change, index + clip.text.length);
+    return true;
+  }
+
   @override
   void replaceText(
     int index,
@@ -135,6 +289,19 @@ class NoteQuillController extends QuillController {
     // ignore: experimental_member_use
     bool shouldNotifyListeners = true,
   }) {
+    if (len == 0 &&
+        data is String &&
+        (data == '\n' || (data.isNotEmpty && !data.contains('\n'))) &&
+        _isEmptyLineAt(index)) {
+      _typeOnEmptyLine(
+        index,
+        data,
+        textSelection,
+        ignoreFocus: ignoreFocus,
+        shouldNotifyListeners: shouldNotifyListeners,
+      );
+      return;
+    }
     if (_deleteLineBreakAsSeen(index, len, data)) return;
     if (data is Delta) {
       final stripped = withoutPdfAnchors(data);

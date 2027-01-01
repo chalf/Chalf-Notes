@@ -12,11 +12,19 @@ import 'package:chalf_notes/data/providers.dart';
 import 'package:chalf_notes/domain/embeds.dart';
 import 'package:chalf_notes/domain/note.dart';
 import 'package:chalf_notes/features/editor/media/system_clipboard_service.dart';
+import 'package:chalf_notes/features/editor/pdf/note_quill_controller.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart'
-    show ChangeSource, QuillEditor, QuillRawEditorState;
+    show
+        ChangeSource,
+        Document,
+        // ignore: experimental_member_use
+        QuillClipboardConfig,
+        QuillControllerConfig,
+        QuillEditor,
+        QuillRawEditorState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -279,6 +287,173 @@ void main() {
         );
       }
       await tester.pumpAndSettle();
+    }
+
+    test(
+      'partial multiline copy preserves both paragraphs and mixed styles',
+      () async {
+        final source = NoteQuillController(
+          document: Document.fromJson([
+            {'insert': 'A'},
+            {
+              'insert': 'bc',
+              'attributes': {'italic': true},
+            },
+            {
+              'insert': '\n',
+              'attributes': {'header': 2},
+            },
+            {
+              'insert': 'Đỏ',
+              'attributes': {'color': '#FF0000'},
+            },
+            {'insert': ' xyz'},
+            {
+              'insert': '\n',
+              'attributes': {'header': 1},
+            },
+          ]),
+          selection: const TextSelection(baseOffset: 1, extentOffset: 6),
+        );
+        // ignore: experimental_member_use
+        expect(source.clipboardSelection(true), isTrue);
+        source.dispose();
+        late final NoteQuillController target;
+        target = NoteQuillController(
+          config: QuillControllerConfig(
+            // ignore: experimental_member_use
+            clipboardConfig: QuillClipboardConfig(
+              // ignore: experimental_member_use
+              enableExternalRichPaste: false,
+              // ignore: experimental_member_use
+              onClipboardPaste: () async =>
+                  target.pasteCopiedText(mockPlatformTextClipboard),
+            ),
+          ),
+          document: Document.fromJson([
+            {'insert': 'XY\n'},
+          ]),
+          selection: const TextSelection.collapsed(offset: 1),
+        );
+        addTearDown(target.dispose);
+        mockPlatformTextClipboard = 'bc\r\nĐỏ';
+        // ignore: experimental_member_use
+        await target.clipboardPaste();
+        expect(target.document.toDelta().toJson(), [
+          {'insert': 'X'},
+          {
+            'insert': 'bc',
+            'attributes': {'italic': true},
+          },
+          {
+            'insert': '\n',
+            'attributes': {'header': 2},
+          },
+          {
+            'insert': 'Đỏ',
+            'attributes': {'color': '#FF0000'},
+          },
+          {'insert': 'Y'},
+          {
+            'insert': '\n',
+            'attributes': {'header': 1},
+          },
+        ]);
+        expect(target.selection.extentOffset, 6);
+        mockPlatformTextClipboard = 'external';
+        // ignore: experimental_member_use
+        await target.clipboardPaste();
+        expect(target.document.toPlainText(), 'Xbc\nĐỏexternalY\n');
+      },
+    );
+
+    for (final acrossNotes in [false, true]) {
+      testWidgets('rich text paste acrossNotes=$acrossNotes keeps heading, '
+          'inline styles, undo and saved content', (tester) async {
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 10));
+        });
+        final now = DateTime(2026, 12, 30);
+        const heading = [
+          {
+            'insert': 'Abc',
+            'attributes': {'bold': true, 'size': '21', 'color': '#FF0000'},
+          },
+          {
+            'insert': '\n',
+            'attributes': {'header': 1},
+          },
+        ];
+        for (final title in ['Source', 'Target']) {
+          await repo.saveNote(
+            Note(
+              id: title,
+              title: title,
+              bodyDeltaJson: jsonEncode([
+                if (title == 'Source') ...heading,
+                {'insert': 'old\n'},
+              ]),
+              strokes: const [],
+              pageWidth: kDefaultPageWidth,
+              plainFolded: title.toLowerCase(),
+              createdAt: now,
+              updatedAt: now,
+            ),
+          );
+        }
+        await tester.pumpWidget(buildApp());
+        await flushIo(tester);
+        Future<void> open(String title) async {
+          await tester.tap(find.text(title));
+          await flushIo(tester);
+        }
+
+        Future<void> close() async {
+          await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+          await flushIo(tester);
+        }
+
+        QuillEditor editor() =>
+            tester.widget<QuillEditor>(find.byType(QuillEditor));
+        await open('Source');
+        editor().controller.updateSelection(
+          const TextSelection(baseOffset: 0, extentOffset: 3),
+          ChangeSource.local,
+        );
+        // ignore: experimental_member_use
+        expect(editor().controller.clipboardSelection(true), isTrue);
+        await tester.pump();
+        expect(mockPlatformTextClipboard, 'Abc');
+        if (acrossNotes) {
+          await close();
+          await open('Target');
+        }
+        final c = editor().controller;
+        final start = acrossNotes ? 0 : 4;
+        c.updateSelection(
+          TextSelection(baseOffset: start + 3, extentOffset: start),
+          ChangeSource.local,
+        );
+        final original = c.document.toDelta().toJson();
+        // ignore: experimental_member_use
+        await tester.runAsync(() => c.clipboardPaste());
+        await flushIo(tester);
+        final expected = [if (!acrossNotes) ...heading, ...heading];
+        expect(c.document.toDelta().toJson(), expected);
+        expect(c.selection.extentOffset, start + 3);
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        expect(c.document.toDelta().toJson(), original);
+        await tester.tap(find.byIcon(Icons.redo_rounded));
+        await tester.pumpAndSettle();
+        expect(c.document.toDelta().toJson(), expected);
+        await close();
+        await open(acrossNotes ? 'Target' : 'Source');
+        expect(editor().controller.document.toDelta().toJson(), expected);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 10));
+      });
     }
 
     testWidgets(
