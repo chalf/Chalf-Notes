@@ -16,11 +16,13 @@ import 'package:chalf_notes/domain/note.dart';
 import 'package:chalf_notes/domain/stroke.dart';
 import 'package:chalf_notes/features/editor/active_editor_registry.dart';
 import 'package:chalf_notes/features/editor/editor_screen.dart';
+import 'package:chalf_notes/features/editor/history/unified_history.dart';
 import 'package:chalf_notes/features/editor/media/media_picker_service.dart';
 import 'package:chalf_notes/features/editor/media/pdf_metadata_service.dart';
 import 'package:chalf_notes/features/editor/pdf/note_quill_controller.dart';
 import 'package:chalf_notes/features/editor/pdf/pdf_background_pages_layer.dart';
 import 'package:chalf_notes/features/editor/search/note_search_controller.dart';
+import 'package:chalf_notes/features/editor/text/tap_to_type.dart';
 import 'package:chalf_notes/features/pdf_reader/external_pdf_service.dart';
 import 'package:chalf_notes/features/pdf_reader/pdf_reader_screen.dart';
 import 'package:chalf_notes/features/pdf_reader/pdf_reading_progress.dart';
@@ -28,7 +30,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart'
-    show ChangeSource, Document, QuillEditor;
+    show ChangeSource, Document, QuillController, QuillEditor;
 import 'package:flutter_quill/quill_delta.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -474,6 +476,572 @@ void main() {
         expect(controller.activeHit?.tableCol, 2);
       },
     );
+  });
+
+  group('BUG-108 gap embed', () {
+    test('valid gaps round-trip through the codec, invalid ones are rejected', () {
+      final gap = const GapEmbedData(1234.5);
+      expect(GapEmbedData.tryFromPayload(gap.toJsonString())!.height, 1234.5);
+      for (final bad in ['', '{}', '{"h":0}', '{"h":-3}', '{"h":"x"}', '{"h":1e9}']) {
+        expect(GapEmbedData.tryFromPayload(bad), isNull, reason: bad);
+      }
+      final json = jsonEncode([
+        {'insert': 'A\n'},
+        {
+          'insert': {NoteEmbedTypes.gap: gap.toJsonString()},
+        },
+        {'insert': '\nB\n'},
+      ]);
+      expect(NoteJsonCodec.tryParseDeltaJson(json), isNotNull);
+      final badJson = jsonEncode([
+        {'insert': 'A\n'},
+        {
+          'insert': {NoteEmbedTypes.gap: '{"h":-1}'},
+        },
+        {'insert': '\n'},
+      ]);
+      expect(NoteJsonCodec.tryParseDeltaJson(badJson), isNull);
+    });
+
+    test('BUG-110: very tall gaps split into valid chunks covering the same space', () {
+      expect(
+        TapToTypeHelper.gapChunksFor(gapHeight: 1234, lineSpacing: 8),
+        [1234],
+      );
+      for (final total in [1114840.0, 1356696.0, 5000000.0]) {
+        const spacing = 8.0;
+        final chunks = TapToTypeHelper.gapChunksFor(
+          gapHeight: total,
+          lineSpacing: spacing,
+        );
+        expect(chunks.length, greaterThan(1), reason: '$total');
+        for (final h in chunks) {
+          expect(GapEmbedData.tryFromPayload(GapEmbedData(h).toJsonString()),
+              isNotNull,
+              reason: '$total');
+        }
+        // Each extra gap line adds its own paragraph spacing.
+        final covered =
+            chunks.fold<double>(0, (a, b) => a + b) +
+            (chunks.length - 1) * spacing;
+        expect(covered, closeTo(total, 0.001));
+      }
+    });
+
+    test('BUG-111: Backspace on the line after a gap shrinks it by one line, never joins', () {
+      NoteQuillController build(double h) {
+        final c = NoteQuillController(
+          document: Document.fromJson([
+            {'insert': 'A\n'},
+            {
+              'insert': {NoteEmbedTypes.gap: GapEmbedData(h).toJsonString()},
+            },
+            {'insert': '\n\n'},
+          ]),
+          selection: const TextSelection.collapsed(offset: 4),
+        )..gapLinePitch = () => 30;
+        addTearDown(c.dispose);
+        return c;
+      }
+
+      double? gapHeight(QuillController c) {
+        for (final op in c.document.toDelta().toList()) {
+          final data = op.data;
+          if (data is Map && data.containsKey(NoteEmbedTypes.gap)) {
+            return GapEmbedData.tryFromPayload(data[NoteEmbedTypes.gap])!.height;
+          }
+        }
+        return null;
+      }
+
+      // Caret at the start of the line after the gap (offset 4).
+      final c = build(300);
+      c.replaceText(3, 1, '', const TextSelection.collapsed(offset: 3));
+      expect(gapHeight(c), 270);
+      expect(c.selection, const TextSelection.collapsed(offset: 4));
+      expect(c.document.toPlainText(), 'A\n\uFFFC\n\n');
+      // Each Backspace is one Undo step and Undo restores the full gap.
+      c.undo();
+      expect(gapHeight(c), 300);
+
+      // A gap of about one line disappears with its line.
+      final small = build(40);
+      small.replaceText(3, 1, '', const TextSelection.collapsed(offset: 3));
+      expect(gapHeight(small), isNull);
+      expect(small.document.toPlainText(), 'A\n\n');
+      expect(small.selection, const TextSelection.collapsed(offset: 2));
+    });
+
+    group('BUG-115/116: Delete and Backspace act on the lines the user sees', () {
+      const anchor = '{"path":"attachments/n/a.pdf","name":"a.pdf","top":40}';
+      NoteQuillController build(List<Map<String, dynamic>> ops, int caret) {
+        final c = NoteQuillController(
+          document: Document.fromJson(ops),
+          selection: TextSelection.collapsed(offset: caret),
+        )..gapLinePitch = () => 30;
+        addTearDown(c.dispose);
+        return c;
+      }
+
+      Map<String, dynamic> pdf() => {
+        'insert': {NoteEmbedTypes.pdf: anchor},
+      };
+      Map<String, dynamic> gap(double h) => {
+        'insert': {NoteEmbedTypes.gap: GapEmbedData(h).toJsonString()},
+      };
+      String json(QuillController c) => jsonEncode(c.document.toDelta().toJson());
+
+      test('Delete before an anchor line then a gap shrinks the gap one line '
+          'at a time and never removes it whole', () {
+        // Intro\n [pdf]\n [gap 100]\n Text\n
+        final c = build([
+          {'insert': 'Intro\n'},
+          pdf(),
+          {'insert': '\n'},
+          gap(100),
+          {'insert': '\nText\n'},
+        ], 5);
+        final original = json(c);
+        final heights = <String>[];
+        for (var i = 0; i < 4; i++) {
+          c.replaceText(5, 1, '', const TextSelection.collapsed(offset: 5));
+          expect(c.selection, const TextSelection.collapsed(offset: 5));
+          heights.add(json(c));
+        }
+        expect(heights[0], contains(r'\"h\":70'));
+        expect(heights[1], contains(r'\"h\":40'));
+        // 10 < pitch / 2: the gap line goes away, the anchor stays.
+        expect(heights[2], isNot(contains(NoteEmbedTypes.gap)));
+        expect(c.document.toPlainText(), startsWith('IntroText\n'));
+        expect(json(c), contains(r'\"top\":40'));
+        // Each key press is one Undo step.
+        for (var i = 0; i < 4; i++) {
+          c.undo();
+        }
+        expect(json(c), original);
+      });
+
+      test('Delete or Backspace across an anchor line joins the two visible '
+          'lines and keeps the anchor on its own line', () {
+        List<Map<String, dynamic>> ops() => [
+          {'insert': 'Intro\n'},
+          pdf(),
+          {'insert': '\nNext\n'},
+        ];
+        const joined = 'IntroNext\n\uFFFC\n';
+
+        final del = build(ops(), 5);
+        final original = json(del);
+        del.replaceText(5, 1, '', const TextSelection.collapsed(offset: 5));
+        expect(del.document.toPlainText(), joined);
+        expect(del.selection, const TextSelection.collapsed(offset: 5));
+        expect(json(del), contains(r'\"top\":40'));
+        del.undo();
+        expect(json(del), original);
+        del.redo();
+        expect(del.document.toPlainText(), joined);
+
+        // Caret at the start of "Next" (offset 8).
+        final back = build(ops(), 8);
+        back.replaceText(7, 1, '', const TextSelection.collapsed(offset: 7));
+        expect(back.document.toPlainText(), joined);
+        expect(back.selection, const TextSelection.collapsed(offset: 5));
+
+        // The joined line keeps the lower line's format; the anchor line
+        // stays unformatted.
+        final listed = build([
+          {'insert': 'Intro\n'},
+          pdf(),
+          {'insert': '\nNext'},
+          {
+            'insert': '\n',
+            'attributes': {'list': 'bullet'},
+          },
+        ], 5);
+        listed.replaceText(5, 1, '', const TextSelection.collapsed(offset: 5));
+        expect(listed.document.toDelta().toJson(), [
+          {'insert': 'IntroNext'},
+          {
+            'insert': '\n',
+            'attributes': {'list': 'bullet'},
+          },
+          pdf(),
+          {'insert': '\n'},
+        ]);
+      });
+
+      test('Delete with only anchor lines below and Backspace with only '
+          'anchor lines above change nothing', () {
+        final below = build([
+          {'insert': 'End\n'},
+          pdf(),
+          {'insert': '\n'},
+        ], 3);
+        final before = json(below);
+        below.replaceText(3, 1, '', const TextSelection.collapsed(offset: 3));
+        expect(json(below), before);
+
+        final above = build([
+          pdf(),
+          {'insert': '\nTop\n'},
+        ], 2);
+        final top = json(above);
+        above.replaceText(1, 1, '', const TextSelection.collapsed(offset: 1));
+        expect(json(above), top);
+      });
+
+      test('BUG-117: an anchor saved after text on the same line (older '
+          'versions) never costs a character on Backspace or Delete', () {
+        for (final word in ['Intro', 'Tiếng Việt', 'Hi 👋']) {
+          List<Map<String, dynamic>> ops() => [
+            {'insert': word},
+            pdf(),
+            {'insert': '\n\n\nNext\n'},
+          ];
+          final n = word.length;
+          final normalized = '$word\n\uFFFC\n\nNext\n';
+
+          // Backspace at the start of the empty line below the anchor.
+          final back = build(ops(), n + 2);
+          final original = json(back);
+          back.replaceText(n + 1, 1, '', TextSelection.collapsed(offset: n + 1));
+          expect(back.document.toPlainText(), normalized, reason: word);
+          expect(back.selection, TextSelection.collapsed(offset: n));
+          expect(json(back), contains(r'\"top\":40'));
+          back.undo();
+          expect(json(back), original);
+          back.redo();
+          expect(back.document.toPlainText(), normalized);
+
+          // Delete at the end of the text, right before the anchor.
+          final del = build(ops(), n);
+          del.replaceText(n, 1, '', TextSelection.collapsed(offset: n));
+          expect(del.document.toPlainText(), normalized, reason: word);
+          expect(del.selection, TextSelection.collapsed(offset: n));
+        }
+      });
+
+      test('BUG-118: after a join the caret ends the joined text, never sits '
+          'on the anchor line, and typing lands there', () {
+        for (final below in ['\n\n\nNext\n', '\nNext\n']) {
+          final c = build([
+            {'insert': 'Intro\n'},
+            pdf(),
+            {'insert': below},
+          ], 8);
+          c.replaceText(7, 1, '', const TextSelection.collapsed(offset: 7));
+          expect(c.selection, const TextSelection.collapsed(offset: 5));
+          c.replaceText(5, 0, 'Z', const TextSelection.collapsed(offset: 6));
+          final text = c.document.toPlainText();
+          expect(text, startsWith('IntroZ'));
+          // The anchor is still alone on its line.
+          final at = text.indexOf('\uFFFC');
+          expect(text[at - 1], '\n');
+          expect(text[at + 1], '\n');
+        }
+      });
+
+      test('BUG-119: notes saved with an anchor on a text line open with the '
+          'anchor on its own line, text and format intact', () {
+        Document doc(List<Map<String, dynamic>> ops) => Document.fromJson(ops);
+
+        // Already normalized: the same document comes back, untouched.
+        final clean = doc([
+          {'insert': 'Intro\n'},
+          pdf(),
+          {'insert': '\nNext\n'},
+        ]);
+        expect(identical(withPdfAnchorsOnOwnLines(clean), clean), isTrue);
+
+        for (final word in ['Intro', 'Tiếng Việt', 'Hi 👋']) {
+          final fixed = withPdfAnchorsOnOwnLines(
+            doc([
+              {'insert': word},
+              pdf(),
+              {
+                'insert': '\n',
+                'attributes': {'header': 1},
+              },
+              gap(100),
+              {'insert': '\nNext\n'},
+            ]),
+          );
+          expect(fixed.toDelta().toJson(), [
+            {'insert': word},
+            {
+              'insert': '\n',
+              'attributes': {'header': 1},
+            },
+            pdf(),
+            {'insert': '\n'},
+            gap(100),
+            {'insert': '\nNext\n'},
+          ], reason: word);
+          expect(fixed.history.stack.undo, isEmpty);
+        }
+
+        // Text after the anchor on its line: the anchor moves below it.
+        final after = withPdfAnchorsOnOwnLines(
+          doc([
+            {'insert': 'A\n'},
+            pdf(),
+            {'insert': 'Tail\n'},
+          ]),
+        );
+        expect(after.toPlainText(), 'A\nTail\n\uFFFC\n');
+
+        // After opening, → from "Intr|o" then Delete joins the next line.
+        final c = NoteQuillController(
+          document: withPdfAnchorsOnOwnLines(
+            doc([
+              {'insert': 'Intro'},
+              pdf(),
+              {'insert': '\nTiếng Việt\n'},
+            ]),
+          ),
+          selection: const TextSelection.collapsed(offset: 4),
+        )..gapLinePitch = () => 30;
+        addTearDown(c.dispose);
+        c.updateSelection(
+          const TextSelection.collapsed(offset: 5),
+          ChangeSource.local,
+        );
+        expect(c.selection.extentOffset, 5);
+        c.replaceText(5, 1, '', const TextSelection.collapsed(offset: 5));
+        expect(c.document.toPlainText(), 'IntroTiếng Việt\n\uFFFC\n');
+      });
+
+      test('BUG-120: Undo then Redo of a join puts the caret back after the '
+          'joined text, so typing continues there', () {
+        final c = build([
+          {'insert': 'Intro\n'},
+          pdf(),
+          {'insert': '\n\n\nTiếng Việt\n'},
+        ], 8);
+        final history = UnifiedHistory(quillController: c);
+        addTearDown(history.dispose);
+        c.runAsOneEdit = (edit) => history.runTextGroup(edit);
+        final original = json(c);
+
+        c.replaceText(7, 1, '', const TextSelection.collapsed(offset: 7));
+        final joined = json(c);
+        expect(c.selection, const TextSelection.collapsed(offset: 5));
+        expect(history.undoLength, 1);
+
+        history.undo();
+        expect(json(c), original);
+        expect(c.selection.extentOffset, 8);
+        history.redo();
+        expect(json(c), joined);
+        expect(c.selection, const TextSelection.collapsed(offset: 5));
+        c.replaceText(5, 0, 'Z', const TextSelection.collapsed(offset: 6));
+        expect(c.document.toPlainText(), startsWith('IntroZ\n\uFFFC\n'));
+      });
+
+      for (final count in [2, 32, 33, 65]) {
+        for (final leading in [false, true]) {
+          test('R19 $count anchors leading=$leading', () {
+            final ops = <Map<String, dynamic>>[
+              if (!leading) {'insert': 'Intro\n'},
+              for (var i = 0; i < count; i++) ...[
+                pdf(),
+                {'insert': '\n'},
+              ],
+              if (leading) {'insert': 'Intro\n'},
+            ];
+            final end = leading ? 2 * count : 5;
+            final target = end + (leading ? -1 : 1);
+            final c = build(ops, end);
+            final original = json(c);
+            c.updateSelection(
+              TextSelection.collapsed(offset: target),
+              ChangeSource.local,
+            );
+            final pos = c.selection.extentOffset;
+            expect(json(c), original);
+            debugPrint('R19 n=$count leading=$leading end=$end pos=$pos');
+            expect(pos, end);
+            c.updateSelection(
+              TextSelection(baseOffset: end, extentOffset: target),
+              ChangeSource.local,
+            );
+            expect(c.selection.isCollapsed, isTrue);
+            expect(c.selection.extentOffset, end);
+            expect(json(c), original);
+          });
+        }
+      }
+
+      test('BUG-121: long runs of anchors (one per PDF file) are skipped in '
+          'full, with Shift, Delete and Backspace, and a document of only '
+          'anchors does not hang', () {
+        List<Map<String, dynamic>> anchors(int n) => [
+          for (var i = 0; i < n; i++) ...[
+            pdf(),
+            {'insert': '\n'},
+          ],
+        ];
+        // Intro\n [pdf]\n ×70 Tail\n: → after Intro goes down to Tail.
+        final mid = build([
+          {'insert': 'Intro\n'},
+          ...anchors(70),
+          {'insert': 'Tail\n'},
+        ], 5);
+        final tail = 6 + 140;
+        mid.updateSelection(
+          const TextSelection.collapsed(offset: 6),
+          ChangeSource.local,
+        );
+        expect(mid.selection.extentOffset, tail);
+        // ← from the start of Tail goes back up to the end of Intro.
+        mid.updateSelection(
+          TextSelection.collapsed(offset: tail - 1),
+          ChangeSource.local,
+        );
+        expect(mid.selection.extentOffset, 5);
+        // Shift+↓-like extension across the run.
+        mid.updateSelection(
+          const TextSelection(baseOffset: 2, extentOffset: 7),
+          ChangeSource.local,
+        );
+        expect(mid.selection.baseOffset, 2);
+        expect(mid.selection.extentOffset, tail);
+
+        // Delete at the end of Intro joins Tail across all 70 anchors.
+        mid.updateSelection(
+          const TextSelection.collapsed(offset: 5),
+          ChangeSource.local,
+        );
+        mid.replaceText(5, 1, '', const TextSelection.collapsed(offset: 5));
+        expect(mid.document.toPlainText(), startsWith('IntroTail\n\uFFFC\n'));
+        expect(
+          '\uFFFC'.allMatches(mid.document.toPlainText()).length,
+          70,
+        );
+        expect(mid.selection, const TextSelection.collapsed(offset: 5));
+
+        // Backspace at the start of Tail joins up across all 70 anchors.
+        final back = build([
+          {'insert': 'Intro\n'},
+          ...anchors(70),
+          {'insert': 'Tail\n'},
+        ], tail);
+        back.replaceText(
+          tail - 1,
+          1,
+          '',
+          TextSelection.collapsed(offset: tail - 1),
+        );
+        expect(back.document.toPlainText(), startsWith('IntroTail\n\uFFFC\n'));
+        expect(back.selection, const TextSelection.collapsed(offset: 5));
+
+        // Only anchors: every move terminates and the Delta is unchanged.
+        final only = build(anchors(70), 0);
+        final original = json(only);
+        for (final target in [1, 2, 71, 139, 140]) {
+          only.updateSelection(
+            TextSelection.collapsed(offset: target),
+            ChangeSource.local,
+          );
+        }
+        expect(json(only), original);
+      });
+
+      test('BUG-121: moving past the last text line onto trailing anchors '
+          'keeps the caret at the end of the text', () {
+        // IntroTiếng Việt\n [pdf]\n [pdf]\n
+        final c = build([
+          {'insert': 'IntroTiếng Việt\n'},
+          pdf(),
+          {'insert': '\n'},
+          pdf(),
+          {'insert': '\n'},
+        ], 15);
+        final original = json(c);
+        for (final target in [16, 17, 18, 19]) {
+          c.updateSelection(
+            TextSelection.collapsed(offset: target),
+            ChangeSource.local,
+          );
+          expect(c.selection, const TextSelection.collapsed(offset: 15));
+          c.updateSelection(
+            const TextSelection.collapsed(offset: 15),
+            ChangeSource.local,
+          );
+        }
+        // Shift+→ extends nowhere: the selection stays collapsed at 15.
+        c.updateSelection(
+          const TextSelection(baseOffset: 15, extentOffset: 16),
+          ChangeSource.local,
+        );
+        expect(c.selection.baseOffset, 15);
+        expect(c.selection.extentOffset, 15);
+        // Shift+→ from inside the text stops at the end of the text.
+        c.updateSelection(
+          const TextSelection(baseOffset: 10, extentOffset: 16),
+          ChangeSource.local,
+        );
+        expect(c.selection.baseOffset, 10);
+        expect(c.selection.extentOffset, 15);
+        expect(json(c), original);
+
+        c.updateSelection(
+          const TextSelection.collapsed(offset: 16),
+          ChangeSource.local,
+        );
+        c.replaceText(
+          c.selection.extentOffset,
+          0,
+          'Z',
+          TextSelection.collapsed(offset: c.selection.extentOffset + 1),
+        );
+        expect(c.document.toPlainText(), 'IntroTiếng ViệtZ\n\uFFFC\n\uFFFC\n');
+      });
+
+      test('BUG-121: with text below the PDF, → still goes down to it, and '
+          'a document of only invisible lines leaves the caret alone', () {
+        final below = build([
+          {'insert': 'Intro\n'},
+          pdf(),
+          {'insert': '\nTiếng Việt\n'},
+        ], 5);
+        below.updateSelection(
+          const TextSelection.collapsed(offset: 6),
+          ChangeSource.local,
+        );
+        expect(below.selection, const TextSelection.collapsed(offset: 8));
+
+        final trailingGap = build([
+          {'insert': 'B\n'},
+          gap(300),
+          {'insert': '\n'},
+        ], 1);
+        trailingGap.updateSelection(
+          const TextSelection.collapsed(offset: 2),
+          ChangeSource.local,
+        );
+        expect(trailingGap.selection, const TextSelection.collapsed(offset: 1));
+
+        final only = build([pdf(), {'insert': '\n'}], 0);
+        only.updateSelection(
+          const TextSelection.collapsed(offset: 1),
+          ChangeSource.local,
+        );
+        expect(only.selection.extentOffset, anyOf(0, 1));
+      });
+
+      test('Delete at the end of a text line right before a gap shrinks it', () {
+        final c = build([
+          {'insert': 'B\n'},
+          gap(300),
+          {'insert': '\nText\n'},
+        ], 1);
+        c.replaceText(1, 1, '', const TextSelection.collapsed(offset: 1));
+        expect(json(c), contains(r'\"h\":270'));
+        expect(c.document.toPlainText(), 'B\n\uFFFC\nText\n');
+        expect(c.selection, const TextSelection.collapsed(offset: 1));
+      });
+    });
   });
 
   group('Samsung behavior: invisible PDF anchors survive text edits', () {
@@ -2621,6 +3189,1563 @@ void main() {
       },
     );
 
+    for (final pageNumber in [2, 10]) {
+      testWidgets('Review11 page $pageNumber caret position', (tester) async {
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 10));
+        });
+
+        final pdfSrc = writeTempFile('b107.pdf', _kMinimalPdfBytes);
+        final handle = _CountingRenderHandle(
+          pageCount: 12,
+          pageSize: const Size(595, 842),
+        );
+        fakePicker.nextPdf = PickedMediaFile(
+          path: pdfSrc.path,
+          name: 'b107.pdf',
+        );
+        fakeMetadata.nextResult = const PdfInspectionResult(
+          pageCount: 12,
+          isPasswordProtected: false,
+        );
+
+        Widget app() => ProviderScope(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(db),
+            noteRepositoryProvider.overrideWithValue(repo),
+            attachmentStorageProvider.overrideWithValue(storage),
+            mediaPickerServiceProvider.overrideWithValue(fakePicker),
+            pdfMetadataServiceProvider.overrideWithValue(fakeMetadata),
+            pdfBackgroundDocumentServiceProvider.overrideWithValue(
+              _SingleHandleBgService(handle),
+            ),
+            externalPdfServiceProvider.overrideWithValue(fakeExternalPdf),
+          ],
+          child: const ChalfNotesApp(),
+        );
+
+        tester.view.physicalSize =
+            Size(800, 400) * tester.view.devicePixelRatio;
+        addTearDown(tester.view.resetPhysicalSize);
+        handle.pageSizes[1] = const Size(842, 595);
+        await tester.pumpWidget(app());
+        await flushIo(tester);
+        await tester.tap(find.byType(FloatingActionButton));
+        await flushIo(tester);
+
+        final quill = tester.widget<QuillEditor>(find.byType(QuillEditor));
+        final controller = quill.controller;
+        controller.replaceText(
+          0,
+          0,
+          'Intro',
+          const TextSelection.collapsed(offset: 5),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('editor_insert_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('insert_pdf_action')));
+        await flushIo(tester);
+
+        final targetPage = find.byKey(
+          Key('pdf_background_page_${pageNumber - 1}'),
+        );
+        await tester.ensureVisible(targetPage);
+        await tester.pumpAndSettle();
+        final pageRect = tester.getRect(targetPage);
+        final before = controller.document.toPlainText();
+        int newlines(String text) => '\n'.allMatches(text).length;
+
+        Rect caretRect() {
+          final render = quill.config.editorKey!.currentState!.renderEditor;
+          final local = render.getLocalRectForCaret(
+            TextPosition(offset: controller.selection.extentOffset),
+          );
+          return Rect.fromPoints(
+            render.localToGlobal(local.topLeft),
+            render.localToGlobal(local.bottomRight),
+          );
+        }
+
+        final tap = Offset(pageRect.center.dx, pageRect.top + 120);
+        expect(
+          tester.getRect(find.byType(Scaffold).last).contains(tap),
+          isTrue,
+        );
+        await tester.tapAt(tap);
+        await tester.pumpAndSettle();
+        final added =
+            newlines(controller.document.toPlainText()) - newlines(before);
+        double relativeY() =>
+            caretRect().center.dy - tester.getRect(targetPage).top;
+        debugPrint(
+          'PROBE tap=$tap page=$pageRect added=$added caretYRelativeToPage=${relativeY()}',
+        );
+        expect(added, greaterThan(0));
+        expect(relativeY(), closeTo(120, 40));
+        final pos = controller.selection.extentOffset;
+        controller.replaceText(
+          pos,
+          0,
+          'Tiếng Việt',
+          TextSelection.collapsed(offset: pos + 10),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.document.toPlainText(), contains('Tiếng Việt'));
+        expect(relativeY(), closeTo(120, 40));
+        tester.view.physicalSize =
+            Size(400, 800) * tester.view.devicePixelRatio;
+        addTearDown(tester.view.resetPhysicalSize);
+        await tester.pumpAndSettle();
+        debugPrint(
+          'PROBE resize page=${tester.getRect(targetPage)} caretYRelativeToPage=${relativeY()}',
+        );
+        expect(controller.document.toPlainText(), contains('Tiếng Việt'));
+        expect(controller.selection.extentOffset, pos + 10);
+        final third = tester.getRect(
+          find.byKey(const Key('pdf_background_page_2')),
+        );
+        debugPrint('PROBE page3=$third caret=${caretRect()}');
+        expect(
+          relativeY(),
+          inInclusiveRange(0, tester.getSize(targetPage).height),
+        );
+        await disposeTree(tester);
+      });
+    }
+
+    Future<({QuillController controller, QuillEditor quill})> openNoteWithPdf(
+      WidgetTester tester, {
+      required int pageCount,
+      Size viewSize = const Size(800, 600),
+      Size pageSize = const Size(595, 842),
+      bool insertPdf = true,
+    }) async {
+      final pdfSrc = writeTempFile('far.pdf', _kMinimalPdfBytes);
+      final handle = _CountingRenderHandle(
+        pageCount: pageCount,
+        pageSize: pageSize,
+      );
+      fakePicker.nextPdf = PickedMediaFile(path: pdfSrc.path, name: 'far.pdf');
+      fakeMetadata.nextResult = PdfInspectionResult(
+        pageCount: pageCount,
+        isPasswordProtected: false,
+      );
+      tester.view.physicalSize = viewSize * tester.view.devicePixelRatio;
+      addTearDown(tester.view.resetPhysicalSize);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(db),
+            noteRepositoryProvider.overrideWithValue(repo),
+            attachmentStorageProvider.overrideWithValue(storage),
+            mediaPickerServiceProvider.overrideWithValue(fakePicker),
+            pdfMetadataServiceProvider.overrideWithValue(fakeMetadata),
+            pdfBackgroundDocumentServiceProvider.overrideWithValue(
+              _SingleHandleBgService(handle),
+            ),
+            externalPdfServiceProvider.overrideWithValue(fakeExternalPdf),
+          ],
+          child: const ChalfNotesApp(),
+        ),
+      );
+      await flushIo(tester);
+      await tester.tap(find.byType(FloatingActionButton));
+      await flushIo(tester);
+      final quill = tester.widget<QuillEditor>(find.byType(QuillEditor));
+      quill.controller.replaceText(
+        0,
+        0,
+        'Intro',
+        const TextSelection.collapsed(offset: 5),
+      );
+      await tester.pumpAndSettle();
+      if (!insertPdf) return (controller: quill.controller, quill: quill);
+      await tester.tap(find.byKey(const Key('editor_insert_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('insert_pdf_action')));
+      await flushIo(tester);
+      return (controller: quill.controller, quill: quill);
+    }
+
+    for (final withPdf in [false, true]) {
+      testWidgets(
+        'BUG-114: a tap at either side of a soft wrap keeps the caret on the tapped line (${withPdf ? 'with' : 'without'} PDF)',
+        (tester) async {
+          addTearDown(() => disposeTree(tester));
+          final note = await openNoteWithPdf(
+            tester,
+            pageCount: 3,
+            viewSize: const Size(400, 800),
+            insertPdf: withPdf,
+          );
+          final c = note.controller;
+          final r = note.quill.config.editorKey!.currentState!.renderEditor;
+          Rect caret(TextPosition pos) {
+            final loc = r.getLocalRectForCaret(pos);
+            return Rect.fromPoints(
+              r.localToGlobal(loc.topLeft),
+              r.localToGlobal(loc.bottomRight),
+            );
+          }
+
+          c.replaceText(
+            0,
+            5,
+            'abcdef ' * 16,
+            const TextSelection.collapsed(offset: 0),
+          );
+          await tester.pumpAndSettle();
+          final editorRect = tester.getRect(find.byType(QuillEditor));
+          final line1 = caret(const TextPosition(offset: 0)).center.dy;
+
+          // End of the first visual line (upstream side of the wrap).
+          await tester.tapAt(Offset(editorRect.right - 3, line1));
+          await tester.pumpAndSettle();
+          final wrap = c.selection.extentOffset;
+          expect(wrap, greaterThan(0));
+          expect(caret(c.selection.extent).center.dy, closeTo(line1, 3));
+
+          // Typing goes in at the tapped spot and the text stays intact.
+          final before = c.document.toPlainText();
+          c.replaceText(
+            wrap,
+            0,
+            'Ạ',
+            TextSelection.collapsed(offset: wrap + 1),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            c.document.toPlainText(),
+            before.replaceRange(wrap, wrap, 'Ạ'),
+          );
+          c.replaceText(
+            wrap,
+            1,
+            '',
+            TextSelection.collapsed(offset: wrap),
+          );
+          await tester.pumpAndSettle();
+
+          // Start of the second visual line (downstream side of the wrap).
+          await tester.tapAt(Offset(editorRect.right - 3, line1));
+          await tester.pumpAndSettle();
+          final wrapAgain = c.selection.extentOffset;
+          final line2 = caret(TextPosition(offset: wrapAgain)).center.dy;
+          expect(line2, greaterThan(line1 + 10));
+          await tester.tapAt(
+            Offset(caret(TextPosition(offset: wrapAgain)).left + 1, line2),
+          );
+          await tester.pumpAndSettle();
+          expect(caret(c.selection.extent).center.dy, closeTo(line2, 3));
+
+          // Shift+← from the end of line 1 selects backwards from there.
+          await tester.tapAt(Offset(editorRect.right - 3, line1));
+          await tester.pumpAndSettle();
+          final end1 = c.selection.extentOffset;
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+          await tester.pumpAndSettle();
+          expect(c.selection.baseOffset, end1);
+          expect(c.selection.extentOffset, end1 - 1);
+          expect(caret(c.selection.extent).center.dy, closeTo(line1, 3));
+          await disposeTree(tester);
+        },
+      );
+    }
+
+    double caretCenterY(QuillEditor quill, QuillController controller) {
+      final render = quill.config.editorKey!.currentState!.renderEditor;
+      final local = render.getLocalRectForCaret(
+        TextPosition(offset: controller.selection.extentOffset),
+      );
+      return render.localToGlobal(local.center).dy;
+    }
+
+    int gapCount(QuillController controller) => controller.document
+        .toDelta()
+        .toList()
+        .where(
+          (op) =>
+              op.data is Map &&
+              (op.data! as Map).containsKey(NoteEmbedTypes.gap),
+        )
+        .length;
+
+    testWidgets(
+      'BUG-108: a far tap adds one invisible gap + one line at the tapped height (1 Undo step); a tap inside the gap splits it at the tapped height',
+      (tester) async {
+        addTearDown(() => disposeTree(tester));
+        final note = await openNoteWithPdf(tester, pageCount: 12);
+        final controller = note.controller;
+        final before = controller.document.toPlainText();
+
+        final page = find.byKey(const Key('pdf_background_page_9'));
+        await tester.ensureVisible(page);
+        await tester.pumpAndSettle();
+        final rect = tester.getRect(page);
+        await tester.tapAt(Offset(rect.center.dx, rect.top + 150));
+        await tester.pumpAndSettle();
+
+        // One gap and a couple of newlines, not hundreds of blank lines.
+        expect(gapCount(controller), 1);
+        final added = '\n'.allMatches(controller.document.toPlainText()).length -
+            '\n'.allMatches(before).length;
+        expect(added, lessThanOrEqualTo(2));
+        expect(
+          caretCenterY(note.quill, controller) - tester.getRect(page).top,
+          closeTo(150, 40),
+        );
+
+        // Typing lands on page 10 and stays there.
+        final at = controller.selection.extentOffset;
+        controller.replaceText(
+          at,
+          0,
+          'Trang 10',
+          TextSelection.collapsed(offset: at + 8),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          caretCenterY(note.quill, controller) - tester.getRect(page).top,
+          closeTo(150, 40),
+        );
+
+        // A tap inside the blank gap (page 5) puts a real line there.
+        final page5 = find.byKey(const Key('pdf_background_page_4'));
+        await tester.ensureVisible(page5);
+        await tester.pumpAndSettle();
+        final rect5 = tester.getRect(page5);
+        final textBeforeSplit = controller.document.toPlainText();
+        await tester.tapAt(Offset(rect5.center.dx, rect5.top + 200));
+        await tester.pumpAndSettle();
+        expect(gapCount(controller), inInclusiveRange(1, 2));
+        expect(
+          caretCenterY(note.quill, controller) - tester.getRect(page5).top,
+          closeTo(200, 40),
+        );
+        // The text typed on page 10 did not move.
+        await tester.ensureVisible(page);
+        await tester.pumpAndSettle();
+        final typedOffset = controller.document.toPlainText().indexOf(
+          'Trang 10',
+        );
+        final render = note.quill.config.editorKey!.currentState!.renderEditor;
+        final typedY = render
+            .localToGlobal(
+              render
+                  .getLocalRectForCaret(TextPosition(offset: typedOffset))
+                  .center,
+            )
+            .dy;
+        expect(typedY - tester.getRect(page).top, closeTo(150, 40));
+
+        // Each tap is one Undo step.
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        expect(controller.document.toPlainText(), textBeforeSplit);
+        expect(gapCount(controller), 1);
+        await disposeTree(tester);
+      },
+    );
+
+    testWidgets(
+      'BUG-109: text typed on page 2 stays on page 2 when the screen turns 800x400 -> 400x800 -> 800x400, and after save and reopen; notes without a PDF still reflow',
+      (tester) async {
+        addTearDown(() => disposeTree(tester));
+        final note = await openNoteWithPdf(
+          tester,
+          pageCount: 4,
+          viewSize: const Size(800, 400),
+        );
+        final controller = note.controller;
+        final page2 = find.byKey(const Key('pdf_background_page_1'));
+        await tester.ensureVisible(page2);
+        await tester.pumpAndSettle();
+        final rect = tester.getRect(page2);
+        await tester.tapAt(Offset(rect.center.dx, rect.top + 120));
+        await tester.pumpAndSettle();
+        final at = controller.selection.extentOffset;
+        controller.replaceText(
+          at,
+          0,
+          'Tiếng Việt',
+          TextSelection.collapsed(offset: at + 10),
+        );
+        await tester.pumpAndSettle();
+
+        double relative() {
+          final pageRect = tester.getRect(page2);
+          return (caretCenterY(note.quill, controller) - pageRect.top) /
+              pageRect.height;
+        }
+
+        final start = relative();
+        expect(start, inExclusiveRange(0, 1));
+        for (final size in const [Size(400, 800), Size(800, 400)]) {
+          tester.view.physicalSize = size * tester.view.devicePixelRatio;
+          await tester.pumpAndSettle();
+          await tester.ensureVisible(page2);
+          await tester.pumpAndSettle();
+          expect(relative(), closeTo(start, 0.03), reason: '$size');
+        }
+
+        // Saved with the fixed page width; reopening keeps the text on page 2.
+        await tester.tap(find.byTooltip('Back'));
+        await flushIo(tester);
+        final saved = (await tester.runAsync(() => repo.getAllNotes()))!.single;
+        expect(saved.pageWidth, isNot(kDefaultPageWidth));
+        tester.view.physicalSize =
+            const Size(400, 800) * tester.view.devicePixelRatio;
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Tiếng Việt').first);
+        await flushIo(tester);
+        final reopened = tester.widget<QuillEditor>(find.byType(QuillEditor));
+        final offset = reopened.controller.document.toPlainText().indexOf(
+          'Tiếng Việt',
+        );
+        reopened.controller.updateSelection(
+          TextSelection.collapsed(offset: offset + 10),
+          ChangeSource.local,
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(page2);
+        await tester.pumpAndSettle();
+        final pageRect = tester.getRect(page2);
+        expect(
+          (caretCenterY(reopened, reopened.controller) - pageRect.top) /
+              pageRect.height,
+          closeTo(start, 0.03),
+        );
+
+        // Undo back past the PDF insertion: the note reflows again (scale 1).
+        await tester.tap(find.byTooltip('Back'));
+        await flushIo(tester);
+        await tester.tap(find.byType(FloatingActionButton));
+        await flushIo(tester);
+        final plain = tester.widget<QuillEditor>(find.byType(QuillEditor));
+        expect(
+          tester.getSize(find.byType(QuillEditor)).width,
+          closeTo(
+            tester.getSize(find.byKey(const Key('note_page_scale'))).width,
+            0.5,
+          ),
+        );
+        expect(plain.controller.document.toPlainText(), '\n');
+        await disposeTree(tester);
+      },
+    );
+
+    for (final action in [
+      'wrap',
+      'shift',
+      'right',
+      'down',
+      'delete',
+      'drag',
+      'undo',
+    ]) {
+      testWidgets('R14 $action', (tester) async {
+        addTearDown(() => disposeTree(tester));
+        final note = await openNoteWithPdf(
+          tester,
+          pageCount: 12,
+          viewSize: const Size(400, 800),
+        );
+        final c = note.controller;
+        final r = note.quill.config.editorKey!.currentState!.renderEditor;
+        Rect caret(TextPosition pos) {
+          final loc = r.getLocalRectForCaret(pos);
+          return Rect.fromPoints(
+            r.localToGlobal(loc.topLeft),
+            r.localToGlobal(loc.bottomRight),
+          );
+        }
+
+        String delta() => jsonEncode(c.document.toDelta().toJson());
+        if (action == 'wrap') {
+          final text = 'abcdef ' * 16;
+          c.replaceText(0, 5, text, TextSelection.collapsed(offset: 0));
+          await tester.pumpAndSettle();
+          final first = caret(const TextPosition(offset: 0));
+          final p = Offset(
+            tester.getRect(find.byType(QuillEditor)).right - 3,
+            first.center.dy,
+          );
+          final intended = r.getPositionForOffset(p);
+          await tester.tapAt(p);
+          await tester.pumpAndSettle();
+          debugPrint(
+            'R14 wrap tap=$p first=$first intended=$intended box=${caret(intended)} selection=${c.selection} actual=${caret(c.selection.extent)}',
+          );
+          expect(
+            caret(c.selection.extent).center.dy,
+            closeTo(first.center.dy, 3),
+          );
+        } else {
+          final page = find.byKey(const Key('pdf_background_page_9'));
+          await tester.ensureVisible(page);
+          await tester.pumpAndSettle();
+          final rect = tester.getRect(page);
+          await tester.tapAt(Offset(rect.center.dx, rect.top + 160));
+          await tester.pumpAndSettle();
+          final pos = c.selection.extentOffset;
+          final original = delta();
+          c.replaceText(
+            pos,
+            0,
+            'Tiếng Việt',
+            TextSelection.collapsed(offset: pos + 10),
+          );
+          await tester.pumpAndSettle();
+          c.updateSelection(
+            TextSelection.collapsed(offset: pos),
+            ChangeSource.local,
+          );
+          await tester.pumpAndSettle();
+          final before = delta();
+          if (action == 'shift') {
+            await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+            await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+            await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+            await tester.pumpAndSettle();
+            debugPrint('R14 shift selection=${c.selection} pos=$pos');
+            expect(c.selection.isCollapsed, isFalse);
+            expect(c.selection.baseOffset, pos);
+            expect(delta(), before);
+          } else if (action == 'drag') {
+            tester.view.physicalSize =
+                const Size(800, 400) * tester.view.devicePixelRatio;
+            await tester.pumpAndSettle();
+            final word = caret(TextPosition(offset: pos + 2));
+            await tester.longPressAt(word.center);
+            await tester.pumpAndSettle();
+            debugPrint(
+              'R14 scaled tap=$word selection=${c.selection} pos=$pos',
+            );
+            expect(c.selection.start, pos);
+            expect(c.selection.end, pos + 5);
+            expect(delta(), before);
+          } else if (action == 'undo') {
+            await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+            await tester.pumpAndSettle();
+            await tester.tap(find.byIcon(Icons.undo_rounded));
+            await tester.pumpAndSettle();
+            expect(delta(), before);
+          } else {
+            await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+            await tester.pumpAndSettle();
+            debugPrint(
+              'R14 $action left=${c.selection} caret=${caret(c.selection.extent)}',
+            );
+            await tester.sendKeyEvent(
+              action == 'right'
+                  ? LogicalKeyboardKey.arrowRight
+                  : action == 'delete'
+                  ? LogicalKeyboardKey.delete
+                  : LogicalKeyboardKey.arrowDown,
+            );
+            await tester.pumpAndSettle();
+            if (action != 'delete') {
+              expect(delta(), before);
+              expect(c.selection.extentOffset, greaterThanOrEqualTo(pos));
+            }
+          }
+          debugPrint(
+            'R14 $action selection=${c.selection} pos=$pos caret=${caret(c.selection.extent)}',
+          );
+          expect(caret(c.selection.extent).height, lessThan(65));
+          expect(
+            caret(c.selection.extent).center.dy,
+            inInclusiveRange(0, action == 'drag' ? 400 : 800),
+          );
+          expect(NoteJsonCodec.tryParseDeltaJson(delta()), isNotNull);
+          expect(c.document.toPlainText(), contains('Tiếng Việt'));
+          expect(original, contains('gap'));
+        }
+        await disposeTree(tester);
+      });
+    }
+
+    for (final action in ['one', 'repeat', 'type', 'near', 'middle']) {
+      testWidgets('R15 Delete $action', (tester) async {
+        addTearDown(() => disposeTree(tester));
+        final n = await openNoteWithPdf(
+          tester,
+          pageCount: 12,
+          viewSize: const Size(400, 800),
+        );
+        final c = n.controller;
+        final r = n.quill.config.editorKey!.currentState!.renderEditor;
+        String delta() => jsonEncode(c.document.toDelta().toJson());
+        String compact() =>
+            delta().replaceAll(RegExp(r'attachments/[^"]+pdf'), 'file');
+        Offset point(int pos) => r.localToGlobal(
+          r.getLocalRectForCaret(TextPosition(offset: pos)).center,
+        );
+        final page = find.byKey(
+          Key('pdf_background_page_${action == 'near' ? 0 : 9}'),
+        );
+        await tester.ensureVisible(page);
+        await tester.pumpAndSettle();
+        final rect = tester.getRect(page);
+        await tester.tapAt(Offset(rect.center.dx, rect.top + 160));
+        await tester.pumpAndSettle();
+        final at = c.selection.extentOffset;
+        c.replaceText(
+          at,
+          0,
+          'Tiếng Việt',
+          TextSelection.collapsed(offset: at + 10),
+        );
+        await tester.pumpAndSettle();
+        c.updateSelection(
+          TextSelection.collapsed(offset: at),
+          ChangeSource.local,
+        );
+        await tester.pumpAndSettle();
+        if (action == 'middle') {
+          final middle = find.byKey(const Key('pdf_background_page_4'));
+          await tester.ensureVisible(middle);
+          await tester.pumpAndSettle();
+          final mid = tester.getRect(middle);
+          await tester.tapAt(Offset(mid.center.dx, mid.top + 160));
+          await tester.pumpAndSettle();
+          final line = c.selection.extentOffset;
+          c.replaceText(
+            line,
+            0,
+            'B',
+            TextSelection.collapsed(offset: line + 1),
+          );
+          await tester.pumpAndSettle();
+          expect(gapCount(c), 2);
+        } else if (action == 'near') {
+          c.updateSelection(
+            const TextSelection.collapsed(offset: 5),
+            ChangeSource.local,
+          );
+        } else {
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        }
+        await tester.pumpAndSettle();
+        if (action != 'middle') expect(c.selection.extentOffset, 5);
+        final before = delta();
+        final old = point(c.selection.extentOffset);
+        final originalY =
+            point(c.document.toPlainText().indexOf('Tiếng Việt')).dy -
+            tester.getRect(page).top;
+        final heights = <double>[];
+        double textY = originalY;
+        debugPrint('R15 $action start=${compact()} caret=$old');
+        for (
+          var i = 0;
+          i <
+              (action == 'repeat'
+                  ? 4
+                  : action == 'middle'
+                  ? 2
+                  : 1);
+          i++
+        ) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+          await tester.pumpAndSettle();
+          final text = c.document.toPlainText();
+          final idx = text.indexOf('Tiếng Việt');
+          heights.add(r.getLocalRectForCaret(c.selection.extent).height);
+          expect(idx, greaterThan(0));
+          textY = point(idx).dy - tester.getRect(page).top;
+          debugPrint(
+            'R15 $action delete=$i caret=${point(c.selection.extentOffset)} pos=${c.selection.extentOffset} textY=${idx < 0 ? null : point(idx).dy - tester.getRect(page).top} delta=${compact()}',
+          );
+        }
+        if (action == 'type') {
+          final pos = c.selection.extentOffset;
+          c.replaceText(pos, 0, 'Z', TextSelection.collapsed(offset: pos + 1));
+          await tester.pumpAndSettle();
+          debugPrint('R15 type result=${compact()}');
+        }
+        final after = delta();
+        final actual = point(c.selection.extentOffset);
+        final valid = NoteJsonCodec.tryParseDeltaJson(after) != null;
+        if (action == 'one' && after != before) {
+          await tester.tap(find.byIcon(Icons.undo_rounded));
+          await tester.pumpAndSettle();
+          expect(delta(), before);
+          debugPrint('R15 undoSame=${delta() == before}');
+          await tester.tap(find.byIcon(Icons.redo_rounded));
+          await tester.pumpAndSettle();
+          expect(delta(), after);
+          debugPrint('R15 redoSame=${delta() == after}');
+        }
+        await tester.tap(find.byTooltip('Back'));
+        await flushIo(tester);
+        final saved = (await tester.runAsync(() => repo.getAllNotes()))!.single;
+        debugPrint(
+          'R15 $action valid=$valid savedSame=${saved.bodyDeltaJson == after}',
+        );
+        await tester.tap(find.textContaining('Intro').first);
+        await flushIo(tester);
+        final opened = tester
+            .widget<QuillEditor>(find.byType(QuillEditor))
+            .controller;
+        final re = jsonEncode(opened.document.toDelta().toJson());
+        debugPrint(
+          'R15 $action reopened=${re == after} pdf=${page.evaluate().length}',
+        );
+        expect(valid, isTrue);
+        expect(saved.bodyDeltaJson, after);
+        expect(page, findsOneWidget);
+        expect(re, after);
+        expect(re, contains('Tiếng Việt'));
+        if (action == 'type') expect(re, contains('IntroZ'));
+        debugPrint(
+          'R15 $action heights=$heights originalY=$originalY textY=$textY',
+        );
+        if (action == 'one' || action == 'near') {
+          expect(actual.dx, closeTo(old.dx, 2));
+        }
+        if (action == 'repeat' || action == 'middle') {
+          expect(textY, greaterThan(originalY - 200));
+          expect(heights, everyElement(lessThan(60)));
+        }
+        await disposeTree(tester);
+      });
+    }
+
+    for (final action in ['old-join', 'join', 'old-end', 'end']) {
+      testWidgets('R18 PDF $action', (tester) async {
+        final legacy = action.startsWith('old-');
+        addTearDown(() => disposeTree(tester));
+        final src = writeTempFile('closed.pdf', _kMinimalPdfBytes);
+        final file = (await tester.runAsync(
+          () => storage.importFile(
+            noteId: 'closed-pdf',
+            sourcePath: src.path,
+            kind: AttachmentKind.pdf,
+            originalFileName: 'closed.pdf',
+          ),
+        ))!;
+        final pdf = PdfEmbedData(
+          path: file.relativePath,
+          name: 'closed.pdf',
+          top: 48,
+          pageCount: 1,
+        );
+        final now = DateTime.utc(2026, 12, 31, 9);
+        await tester.runAsync(
+          () => repo.saveNote(
+            Note(
+              id: 'closed-pdf',
+              title: 'Closed',
+              bodyDeltaJson: jsonEncode([
+                {'insert': legacy ? 'Intro' : 'Intro\n'},
+                {
+                  'insert': {NoteEmbedTypes.pdf: pdf.toJsonString()},
+                },
+                {
+                  'insert': '\nTiếng Việt\n',
+                },
+              ]),
+              strokes: const [],
+              pageWidth: 400,
+              plainFolded: 'closed line one line two',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              appDatabaseProvider.overrideWithValue(db),
+              noteRepositoryProvider.overrideWithValue(repo),
+              attachmentStorageProvider.overrideWithValue(storage),
+              mediaPickerServiceProvider.overrideWithValue(fakePicker),
+              pdfMetadataServiceProvider.overrideWithValue(fakeMetadata),
+              pdfBackgroundDocumentServiceProvider.overrideWithValue(
+                _SingleHandleBgService(
+                  _CountingRenderHandle(
+                    pageCount: 1,
+                    pageSize: const Size(595, 842),
+                  ),
+                ),
+              ),
+              externalPdfServiceProvider.overrideWithValue(fakeExternalPdf),
+            ],
+            child: const ChalfNotesApp(),
+          ),
+        );
+        await flushIo(tester);
+        await tester.tap(find.text('Closed'));
+        await flushIo(tester);
+
+        final quill = tester.widget<QuillEditor>(find.byType(QuillEditor));
+        final controller = quill.controller;
+        final c = controller;
+        final r = quill.config.editorKey!.currentState!.renderEditor;
+        String delta() => jsonEncode(c.document.toDelta().toJson());
+        final original = delta();
+        Future<void> key(LogicalKeyboardKey key) async {
+          await tester.sendKeyEvent(key);
+          await tester.pumpAndSettle();
+        }
+
+        Future<void> tap(int offset) async {
+          final rect = r.getLocalRectForCaret(TextPosition(offset: offset));
+          await tester.tapAt(r.localToGlobal(rect.center));
+          await tester.pumpAndSettle();
+          expect(c.selection.extentOffset, offset);
+        }
+
+        await tap(4);
+        await key(LogicalKeyboardKey.arrowRight);
+        expect(c.selection.extentOffset, 5);
+        await key(LogicalKeyboardKey.delete);
+        final changed = delta();
+        expect(changed, isNot(original));
+        expect(c.selection.extentOffset, 5);
+        if (action.endsWith('join')) {
+          for (final icon in [Icons.undo_rounded, Icons.redo_rounded]) {
+            await tester.tap(find.byIcon(icon));
+            await tester.pumpAndSettle();
+            expect(delta(), icon == Icons.undo_rounded ? original : changed);
+            expect(c.selection.extentOffset, 5);
+          }
+        }
+        const joined = 'IntroTiếng Việt';
+        expect(c.document.toPlainText(), '$joined\n\uFFFC\n');
+        if (action.endsWith('end')) {
+          await tap(joined.length);
+          await key(LogicalKeyboardKey.arrowRight);
+          final pos = c.selection.extentOffset;
+          final rect = r.getLocalRectForCaret(c.selection.extent);
+          debugPrint('R18 $action pos=$pos rect=$rect');
+          c.replaceText(pos, 0, 'Z', TextSelection.collapsed(offset: pos + 1));
+          await tester.pumpAndSettle();
+        }
+        final text = c.document.toPlainText();
+        debugPrint('R18 $action text=${jsonEncode(text)}');
+        if (action.endsWith('end')) {
+          expect(text, '${joined}Z\n\uFFFC\n');
+        }
+        await disposeTree(tester);
+      });
+    }
+
+    for (final action in ['arrow', 'tap', 'redo', 'old-arrow', 'old-tap', 'old-redo']) {
+      testWidgets('R17 PDF $action', (tester) async {
+        final legacy = action.startsWith('old-');
+        addTearDown(() => disposeTree(tester));
+        final src = writeTempFile('closed.pdf', _kMinimalPdfBytes);
+        final file = (await tester.runAsync(
+          () => storage.importFile(
+            noteId: 'closed-pdf',
+            sourcePath: src.path,
+            kind: AttachmentKind.pdf,
+            originalFileName: 'closed.pdf',
+          ),
+        ))!;
+        final pdf = PdfEmbedData(
+          path: file.relativePath,
+          name: 'closed.pdf',
+          top: 48,
+          pageCount: 1,
+        );
+        final now = DateTime.utc(2026, 12, 31, 9);
+        await tester.runAsync(
+          () => repo.saveNote(
+            Note(
+              id: 'closed-pdf',
+              title: 'Closed',
+              bodyDeltaJson: jsonEncode([
+                {'insert': legacy ? 'Intro' : 'Intro\n'},
+                {
+                  'insert': {NoteEmbedTypes.pdf: pdf.toJsonString()},
+                },
+                {
+                  'insert': action == 'text'
+                      ? '\nTiếng Việt\n'
+                      : '\n\n\n\n\n\nTiếng Việt\n',
+                },
+              ]),
+              strokes: const [],
+              pageWidth: 400,
+              plainFolded: 'closed line one line two',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              appDatabaseProvider.overrideWithValue(db),
+              noteRepositoryProvider.overrideWithValue(repo),
+              attachmentStorageProvider.overrideWithValue(storage),
+              mediaPickerServiceProvider.overrideWithValue(fakePicker),
+              pdfMetadataServiceProvider.overrideWithValue(fakeMetadata),
+              pdfBackgroundDocumentServiceProvider.overrideWithValue(
+                _SingleHandleBgService(
+                  _CountingRenderHandle(
+                    pageCount: 1,
+                    pageSize: const Size(595, 842),
+                  ),
+                ),
+              ),
+              externalPdfServiceProvider.overrideWithValue(fakeExternalPdf),
+            ],
+            child: const ChalfNotesApp(),
+          ),
+        );
+        await flushIo(tester);
+        await tester.tap(find.text('Closed'));
+        await flushIo(tester);
+
+        final quill = tester.widget<QuillEditor>(find.byType(QuillEditor));
+        final controller = quill.controller;
+        final c = controller;
+        final r = quill.config.editorKey!.currentState!.renderEditor;
+        final raw = c.document.toPlainText();
+        Future<void> tap(int at) async {
+          final box = r.getLocalRectForCaret(TextPosition(offset: at));
+          await tester.tapAt(r.localToGlobal(box.center));
+          await tester.pumpAndSettle();
+        }
+
+        if (action.endsWith('redo')) {
+          await tap(raw.indexOf('\uFFFC') + 2);
+          void trace() {
+            debugPrint('R17 $action notify=${c.selection.extentOffset} '
+                'text=${jsonEncode(c.document.toPlainText())}');
+          }
+          c.addListener(trace);
+          await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+          await tester.pumpAndSettle();
+          expect(c.selection.extentOffset, 5);
+          for (final icon in [Icons.undo_rounded, Icons.redo_rounded]) {
+            await tester.tap(find.byIcon(icon));
+            await tester.pumpAndSettle();
+          }
+          c.removeListener(trace);
+        } else if (action.endsWith('arrow')) {
+          await tap(4);
+          expect(c.selection.extentOffset, 4);
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+          await tester.pumpAndSettle();
+        } else {
+          final end = r.getLocalRectForCaret(const TextPosition(offset: 4));
+          await tester.tapAt(r.localToGlobal(end.center + const Offset(30, 0)));
+          await tester.pumpAndSettle();
+        }
+        final pos = c.selection.extentOffset;
+        final rect = r.getLocalRectForCaret(c.selection.extent);
+        c.replaceText(pos, 0, 'Z', TextSelection.collapsed(offset: pos + 1));
+        await tester.pumpAndSettle();
+        debugPrint('R17 $action pos=$pos rect=$rect text=${jsonEncode(c.document.toPlainText())}');
+        expect(c.document.toPlainText(), startsWith('IntroZ'));
+        expect(pos, 5);
+        expect(rect.height, greaterThan(0));
+        await disposeTree(tester);
+      });
+    }
+
+    for (final action in ['normal', 'legacy', 'type', 'text']) {
+      testWidgets('R16 Backspace after PDF $action', (tester) async {
+        final legacy = action == 'legacy';
+        addTearDown(() => disposeTree(tester));
+        final src = writeTempFile('closed.pdf', _kMinimalPdfBytes);
+        final file = (await tester.runAsync(
+          () => storage.importFile(
+            noteId: 'closed-pdf',
+            sourcePath: src.path,
+            kind: AttachmentKind.pdf,
+            originalFileName: 'closed.pdf',
+          ),
+        ))!;
+        final pdf = PdfEmbedData(
+          path: file.relativePath,
+          name: 'closed.pdf',
+          top: 48,
+          pageCount: 1,
+        );
+        final now = DateTime.utc(2026, 12, 31, 9);
+        await tester.runAsync(
+          () => repo.saveNote(
+            Note(
+              id: 'closed-pdf',
+              title: 'Closed',
+              bodyDeltaJson: jsonEncode([
+                {'insert': legacy ? 'Intro' : 'Intro\n'},
+                {
+                  'insert': {NoteEmbedTypes.pdf: pdf.toJsonString()},
+                },
+                {
+                  'insert': action == 'text'
+                      ? '\nTiếng Việt\n'
+                      : '\n\n\n\n\n\nTiếng Việt\n',
+                },
+              ]),
+              strokes: const [],
+              pageWidth: 400,
+              plainFolded: 'closed line one line two',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              appDatabaseProvider.overrideWithValue(db),
+              noteRepositoryProvider.overrideWithValue(repo),
+              attachmentStorageProvider.overrideWithValue(storage),
+              mediaPickerServiceProvider.overrideWithValue(fakePicker),
+              pdfMetadataServiceProvider.overrideWithValue(fakeMetadata),
+              pdfBackgroundDocumentServiceProvider.overrideWithValue(
+                _SingleHandleBgService(
+                  _CountingRenderHandle(
+                    pageCount: 1,
+                    pageSize: const Size(595, 842),
+                  ),
+                ),
+              ),
+              externalPdfServiceProvider.overrideWithValue(fakeExternalPdf),
+            ],
+            child: const ChalfNotesApp(),
+          ),
+        );
+        await flushIo(tester);
+        await tester.tap(find.text('Closed'));
+        await flushIo(tester);
+
+        final quill = tester.widget<QuillEditor>(find.byType(QuillEditor));
+        final controller = quill.controller;
+        final c = controller;
+        final r = quill.config.editorKey!.currentState!.renderEditor;
+        final raw = c.document.toPlainText();
+        final offset = raw.indexOf('\uFFFC') + 2;
+        final box = r.getLocalRectForCaret(TextPosition(offset: offset));
+        final point = r.localToGlobal(box.center);
+        debugPrint('R16 legacy=$legacy before=${jsonEncode(raw)} point=$point');
+        await tester.tapAt(point);
+        await tester.pumpAndSettle();
+        expect(c.selection.extentOffset, offset);
+        expect(c.selection.isCollapsed, isTrue);
+        final original = jsonEncode(c.document.toDelta().toJson());
+        await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+        await tester.pumpAndSettle();
+        if (action == 'type' || action == 'text') {
+          final pos = c.selection.extentOffset;
+          final box = r.getLocalRectForCaret(c.selection.extent);
+          c.replaceText(pos, 0, 'Z', TextSelection.collapsed(offset: pos + 1));
+          await tester.pumpAndSettle();
+          debugPrint(
+            'R16 $action beforeTyping=$pos box=$box afterTyping=${jsonEncode(c.document.toPlainText())}',
+          );
+        }
+        final changed = jsonEncode(c.document.toDelta().toJson());
+        debugPrint(
+          'R16 legacy=$legacy after=${jsonEncode(c.document.toPlainText())} selection=${c.selection}',
+        );
+        if (original != changed && action != 'type' && action != 'text') {
+          await tester.tap(find.byIcon(Icons.undo_rounded));
+          await tester.pumpAndSettle();
+          expect(jsonEncode(c.document.toDelta().toJson()), original);
+          await tester.tap(find.byIcon(Icons.redo_rounded));
+          await tester.pumpAndSettle();
+          expect(jsonEncode(c.document.toDelta().toJson()), changed);
+        }
+        await tester.tap(find.byTooltip('Back'));
+        await flushIo(tester);
+        final saved = (await tester.runAsync(() => repo.getAllNotes()))!.single;
+        expect(saved.bodyDeltaJson, changed);
+        await tester.tap(find.text('Closed'));
+        await flushIo(tester);
+        final reopened = tester
+            .widget<QuillEditor>(find.byType(QuillEditor))
+            .controller;
+        final text = reopened.document.toPlainText();
+        debugPrint('R16 reopened legacy=$legacy text=${jsonEncode(text)}');
+        expect(text, contains('Tiếng Việt'));
+        expect(find.byKey(const Key('pdf_background_page_0')), findsOneWidget);
+        expect(
+          text,
+          startsWith(action == 'type' || action == 'text' ? 'IntroZ' : 'Intro'),
+        );
+        await disposeTree(tester);
+      });
+    }
+    testWidgets('R16 Delete 12 times then undo and redo', (tester) async {
+      addTearDown(() => disposeTree(tester));
+      final n = await openNoteWithPdf(
+        tester,
+        pageCount: 12,
+        viewSize: const Size(400, 800),
+      );
+      final c = n.controller;
+      final page = find.byKey(const Key('pdf_background_page_9'));
+      await tester.ensureVisible(page);
+      await tester.pumpAndSettle();
+      final rect = tester.getRect(page);
+      await tester.tapAt(Offset(rect.center.dx, rect.top + 160));
+      await tester.pumpAndSettle();
+      final at = c.selection.extentOffset;
+      c.replaceText(
+        at,
+        0,
+        'Tiếng Việt',
+        TextSelection.collapsed(offset: at + 10),
+      );
+      await tester.pumpAndSettle();
+      c.updateSelection(
+        const TextSelection.collapsed(offset: 5),
+        ChangeSource.local,
+      );
+      await tester.pumpAndSettle();
+      String delta() => jsonEncode(c.document.toDelta().toJson());
+      final before = delta();
+      double y() {
+        final r = n.quill.config.editorKey!.currentState!.renderEditor;
+        final idx = c.document.toPlainText().indexOf('Tiếng Việt');
+        return r
+                .localToGlobal(
+                  r.getLocalRectForCaret(TextPosition(offset: idx)).center,
+                )
+                .dy -
+            tester.getRect(page).top;
+      }
+
+      final start = y();
+      for (var i = 1; i <= 12; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+        await tester.pumpAndSettle();
+        expect(c.selection.extentOffset, 5);
+        expect(y(), closeTo(start - 32 * i, 1));
+      }
+      final after = delta();
+      int steps = 0;
+      while (steps < 12 && delta() != before) {
+        await tester.tap(find.byIcon(Icons.undo_rounded));
+        await tester.pumpAndSettle();
+        steps++;
+      }
+      expect(delta(), before);
+      for (var i = 0; i < steps; i++) {
+        await tester.tap(find.byIcon(Icons.redo_rounded));
+        await tester.pumpAndSettle();
+      }
+      debugPrint('R16 steps=$steps moved=${start - y()}');
+      expect(delta(), after);
+      await disposeTree(tester);
+    });
+
+    testWidgets('R13 tablet turn', (tester) async {
+      addTearDown(() => disposeTree(tester));
+      final n = await openNoteWithPdf(
+        tester,
+        pageCount: 6,
+        viewSize: const Size(900, 1280),
+      );
+      final page = find.byKey(const Key('pdf_background_page_1'));
+      await tester.ensureVisible(page);
+      await tester.pumpAndSettle();
+      final r = tester.getRect(page);
+      await tester.tapAt(Offset(r.center.dx, r.top + 925));
+      await tester.pumpAndSettle();
+      final c = n.controller;
+      final at = c.selection.extentOffset;
+      c.replaceText(at, 0, 'Việt', TextSelection.collapsed(offset: at + 4));
+      await tester.pumpAndSettle();
+      final y0 = caretCenterY(n.quill, c);
+      expect(y0 - r.top, closeTo(925, 40));
+      tester.view.physicalSize =
+          const Size(1280, 900) * tester.view.devicePixelRatio;
+      await tester.pumpAndSettle();
+      final y = caretCenterY(n.quill, c);
+      debugPrint(
+        'R13 tablet old=$r y=$y0 new=${tester.getRect(page)} y=$y focus=${n.quill.focusNode.hasFocus}',
+      );
+      expect(n.quill.focusNode.hasFocus, isTrue);
+      expect(y, inInclusiveRange(0, 900));
+      await disposeTree(tester);
+    });
+    for (final action in [
+      'left',
+      'up',
+      'backspace',
+      'range',
+      'split',
+      'rotate',
+    ]) {
+      testWidgets('R13 $action', (tester) async {
+        addTearDown(() => disposeTree(tester));
+        final large = action == 'split';
+        final count = large ? 300 : 12;
+        final n = await openNoteWithPdf(
+          tester,
+          pageCount: count,
+          pageSize: large ? const Size(300, 1800) : const Size(595, 842),
+        );
+        final c = n.controller;
+        final last = find.byKey(Key('pdf_background_page_${count - 1}'));
+        String delta() => jsonEncode(c.document.toDelta().toJson());
+        Rect caret() {
+          final r = n.quill.config.editorKey!.currentState!.renderEditor;
+          final box = r.getLocalRectForCaret(
+            TextPosition(offset: c.selection.extentOffset),
+          );
+          return Rect.fromPoints(
+            r.localToGlobal(box.topLeft),
+            r.localToGlobal(box.bottomRight),
+          );
+        }
+
+        Future<void> hit(Finder p, double x) async {
+          await tester.ensureVisible(p);
+          await tester.pumpAndSettle();
+          final rect = tester.getRect(p);
+          await tester.tapAt(
+            Offset(rect.left + x * rect.width, rect.top + 155),
+          );
+          await tester.pumpAndSettle();
+          expect(caret().center.dy - tester.getRect(p).top, closeTo(155, 40));
+        }
+
+        final initial = delta();
+        await hit(last, .9);
+        final before = delta();
+        final pos = c.selection.extentOffset;
+        final base = caret().center.dy - tester.getRect(last).top;
+        if (large) {
+          expect(gapCount(c), 3);
+          await tester.tap(find.byIcon(Icons.undo_rounded));
+          await tester.pumpAndSettle();
+          expect(delta(), initial);
+          await tester.tap(find.byIcon(Icons.redo_rounded));
+          await tester.pumpAndSettle();
+          expect(delta(), before);
+          c.replaceText(
+            pos,
+            0,
+            'Cuối',
+            TextSelection.collapsed(offset: pos + 4),
+          );
+          await tester.pumpAndSettle();
+          for (final i in [99, 100, 199, 200, 225, 50]) {
+            final page = find.byKey(Key('pdf_background_page_$i'));
+            await hit(page, .1);
+            final r = n.quill.config.editorKey!.currentState!.renderEditor;
+            final at = c.document.toPlainText().indexOf('Cuối');
+            final y =
+                r
+                    .localToGlobal(
+                      r.getLocalRectForCaret(TextPosition(offset: at)).center,
+                    )
+                    .dy -
+                tester.getRect(last).top;
+            debugPrint('R13 split page=${i + 1} y=$y base=$base');
+            expect(y, closeTo(base, 40));
+            expect(NoteJsonCodec.tryParseDeltaJson(delta()), isNotNull);
+          }
+        } else if (action == 'backspace') {
+          for (var i = 0; i < 4; i++) {
+            await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+            await tester.pumpAndSettle();
+            expect(caret().height, lessThan(50));
+            expect(
+              caret().center.dy - tester.getRect(last).top,
+              closeTo(base - (i + 1) * 32, 2),
+            );
+          }
+          for (var i = 0; i < 4 && delta() != before; i++) {
+            await tester.tap(find.byIcon(Icons.undo_rounded));
+            await tester.pumpAndSettle();
+          }
+          expect(delta(), before);
+        } else if (action == 'rotate') {
+          tester.view.physicalSize =
+              const Size(400, 800) * tester.view.devicePixelRatio;
+          await tester.pumpAndSettle();
+          await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+          await tester.pumpAndSettle();
+          expect(
+            caret().center.dy - tester.getRect(last).top,
+            closeTo((base - 32) * 360 / 678, 3),
+          );
+        } else {
+          if (action == 'range') {
+            c.replaceText(
+              pos,
+              0,
+              'ABC',
+              TextSelection.collapsed(offset: pos + 3),
+            );
+            await tester.pumpAndSettle();
+            c.updateSelection(
+              TextSelection(baseOffset: pos - 1, extentOffset: pos + 2),
+              ChangeSource.local,
+            );
+            await tester.pumpAndSettle();
+          }
+          await tester.sendKeyEvent(
+            action == 'range'
+                ? LogicalKeyboardKey.backspace
+                : action == 'up'
+                ? LogicalKeyboardKey.arrowUp
+                : LogicalKeyboardKey.arrowLeft,
+          );
+          await tester.pumpAndSettle();
+          debugPrint(
+            'R13 $action pos=$pos selection=${c.selection} caret=${caret()} page=${tester.getRect(last)}',
+          );
+          expect(caret().height, lessThan(50));
+          expect(caret().center.dy, inInclusiveRange(0, 600));
+        }
+        await disposeTree(tester);
+      });
+    }
+
+    testWidgets(
+      'BUG-110: a tap on the last page of a very tall PDF writes only valid gaps, puts the caret at the tap, and the note saves and reopens',
+      (tester) async {
+        addTearDown(() => disposeTree(tester));
+        // 1:4 pages: about 3,000 dp each at this width, ~900,000 dp in total.
+        final note = await openNoteWithPdf(
+          tester,
+          pageCount: 300,
+          pageSize: const Size(595, 2380),
+        );
+        final controller = note.controller;
+        final last = find.byKey(const Key('pdf_background_page_299'));
+        await tester.ensureVisible(last);
+        await tester.pumpAndSettle();
+        final rect = tester.getRect(last);
+        await tester.tapAt(Offset(rect.center.dx, rect.top + 160));
+        await tester.pumpAndSettle();
+
+        expect(gapCount(controller), greaterThan(1));
+        final json = jsonEncode(controller.document.toDelta().toJson());
+        expect(NoteJsonCodec.tryParseDeltaJson(json), isNotNull);
+        expect(
+          caretCenterY(note.quill, controller) - tester.getRect(last).top,
+          closeTo(160, 40),
+        );
+
+        final at = controller.selection.extentOffset;
+        controller.replaceText(
+          at,
+          0,
+          'Việt',
+          TextSelection.collapsed(offset: at + 4),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Back'));
+        await flushIo(tester);
+        expect(find.byType(QuillEditor), findsNothing);
+        final saved = (await tester.runAsync(() => repo.getAllNotes()))!;
+        expect(saved, hasLength(1));
+        expect(saved.single.bodyDeltaJson, contains('Việt'));
+
+        await tester.tap(find.text('Intro').first);
+        await flushIo(tester);
+        final reopened = tester.widget<QuillEditor>(find.byType(QuillEditor));
+        expect(gapCount(reopened.controller), greaterThan(1));
+        final typed = reopened.controller.document.toPlainText().indexOf(
+          'Việt',
+        );
+        reopened.controller.updateSelection(
+          TextSelection.collapsed(offset: typed),
+          ChangeSource.local,
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(last);
+        await tester.pumpAndSettle();
+        expect(
+          caretCenterY(reopened, reopened.controller) -
+              tester.getRect(last).top,
+          closeTo(160, 40),
+        );
+        await disposeTree(tester);
+      },
+    );
+
+    testWidgets(
+      'BUG-111: Backspace right after a far-tap gap keeps a one-line caret at the tapped height and moves it up one line',
+      (tester) async {
+        addTearDown(() => disposeTree(tester));
+        final note = await openNoteWithPdf(tester, pageCount: 12);
+        final controller = note.controller;
+        final page = find.byKey(const Key('pdf_background_page_11'));
+        await tester.ensureVisible(page);
+        await tester.pumpAndSettle();
+        final rect = tester.getRect(page);
+        await tester.tapAt(Offset(rect.center.dx, rect.top + 150));
+        await tester.pumpAndSettle();
+        expect(gapCount(controller), 1);
+
+        Rect caret() {
+          final render = note.quill.config.editorKey!.currentState!.renderEditor;
+          final local = render.getLocalRectForCaret(
+            TextPosition(offset: controller.selection.extentOffset),
+          );
+          return Rect.fromPoints(
+            render.localToGlobal(local.topLeft),
+            render.localToGlobal(local.bottomRight),
+          );
+        }
+
+        final before = caret();
+        final pageTop = tester.getRect(page).top;
+        await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+        await tester.pumpAndSettle();
+        final after = caret();
+        // Still a one-line caret, one line higher, on the same page.
+        expect(after.height, closeTo(before.height, 1));
+        expect(after.center.dy - tester.getRect(page).top,
+            lessThan(before.center.dy - pageTop));
+        expect(after.center.dy - tester.getRect(page).top, greaterThan(80));
+        expect(gapCount(controller), 1);
+
+        // Typing goes on that line, PDF and gap remain.
+        final at = controller.selection.extentOffset;
+        controller.replaceText(
+          at,
+          0,
+          'Sau',
+          TextSelection.collapsed(offset: at + 3),
+        );
+        await tester.pumpAndSettle();
+        expect(caret().height, closeTo(before.height, 1));
+        expect(caret().center.dy - tester.getRect(page).top, greaterThan(80));
+        await disposeTree(tester);
+      },
+    );
+
+    testWidgets(
+      'BUG-113: ← / ↑ / Shift+↑ from the line after a gap never leave a caret on the gap or a PDF anchor line; the caret stays one line tall and on screen, and the content does not change',
+      (tester) async {
+        addTearDown(() => disposeTree(tester));
+        final note = await openNoteWithPdf(tester, pageCount: 12);
+        final controller = note.controller;
+        final page = find.byKey(const Key('pdf_background_page_11'));
+
+        Rect caret() {
+          final render = note.quill.config.editorKey!.currentState!.renderEditor;
+          final local = render.getLocalRectForCaret(
+            TextPosition(offset: controller.selection.extentOffset),
+          );
+          return Rect.fromPoints(
+            render.localToGlobal(local.topLeft),
+            render.localToGlobal(local.bottomRight),
+          );
+        }
+
+        for (final keys in const [
+          [LogicalKeyboardKey.arrowLeft],
+          [LogicalKeyboardKey.arrowUp],
+          [LogicalKeyboardKey.shiftLeft, LogicalKeyboardKey.arrowUp],
+        ]) {
+          await tester.ensureVisible(page);
+          await tester.pumpAndSettle();
+          final rect = tester.getRect(page);
+          await tester.tapAt(Offset(rect.center.dx, rect.top + 150));
+          await tester.pumpAndSettle();
+          final lineHeight = caret().height;
+          final json = jsonEncode(controller.document.toDelta().toJson());
+
+          if (keys.length == 2) {
+            await tester.sendKeyDownEvent(keys[0]);
+            await tester.sendKeyEvent(keys[1]);
+            await tester.sendKeyUpEvent(keys[0]);
+          } else {
+            await tester.sendKeyEvent(keys[0]);
+          }
+          await tester.pumpAndSettle();
+
+          expect(jsonEncode(controller.document.toDelta().toJson()), json,
+              reason: '$keys');
+          expect(caret().height, closeTo(lineHeight, 1), reason: '$keys');
+          final y = caret().center.dy;
+          expect(y, inInclusiveRange(0, 600), reason: '$keys');
+
+          // Undo the tap so every round starts from the same document.
+          FocusManager.instance.primaryFocus?.unfocus();
+          await tester.pumpAndSettle();
+          await tester.tap(find.byIcon(Icons.undo_rounded));
+          await tester.pumpAndSettle();
+          expect(gapCount(controller), 0);
+        }
+        await disposeTree(tester);
+      },
+    );
+
+    testWidgets(
+      'BUG-112: while typing, turning the screen keeps the caret on screen; while only reading it keeps the same paper at the top',
+      (tester) async {
+        addTearDown(() => disposeTree(tester));
+        final note = await openNoteWithPdf(
+          tester,
+          pageCount: 6,
+          viewSize: const Size(400, 800),
+        );
+        final controller = note.controller;
+        final page2 = find.byKey(const Key('pdf_background_page_1'));
+        await tester.ensureVisible(page2);
+        await tester.pumpAndSettle();
+        final rect = tester.getRect(page2);
+        await tester.tapAt(Offset(rect.center.dx, rect.top + 300));
+        await tester.pumpAndSettle();
+        final at = controller.selection.extentOffset;
+        controller.replaceText(
+          at,
+          0,
+          'Tiếng Việt',
+          TextSelection.collapsed(offset: at + 10),
+        );
+        await tester.pumpAndSettle();
+
+        for (final size in const [Size(800, 400), Size(400, 800)]) {
+          tester.view.physicalSize = size * tester.view.devicePixelRatio;
+          await tester.pumpAndSettle();
+          final y = caretCenterY(note.quill, controller);
+          expect(y, inInclusiveRange(0, size.height), reason: '$size');
+        }
+
+        // Reading only: no jump to the caret; the paper at the top stays.
+        FocusManager.instance.primaryFocus?.unfocus();
+        await tester.pumpAndSettle();
+        final page4 = find.byKey(const Key('pdf_background_page_3'));
+        await tester.ensureVisible(page4);
+        await tester.pumpAndSettle();
+        final scroller = find
+            .ancestor(
+              of: find.byType(QuillEditor),
+              matching: find.byType(SingleChildScrollView),
+            )
+            .first;
+        double paperAtTop() {
+          final top = tester.getRect(scroller).top;
+          final page = tester.getRect(page4);
+          return (top - page.top) / page.height;
+        }
+
+        await tester.drag(scroller, const Offset(0, -150));
+        await tester.pumpAndSettle();
+        final reading = paperAtTop();
+        tester.view.physicalSize =
+            const Size(800, 400) * tester.view.devicePixelRatio;
+        await tester.pumpAndSettle();
+        expect(paperAtTop(), closeTo(reading, 0.03));
+        await disposeTree(tester);
+      },
+    );
+
     testWidgets(
       'BUG-107: tapping blank PDF paper adds real body lines at the tapped height (left = right), no separate field, 1 Undo step, no lines on existing text, saved over the page',
       (tester) async {
@@ -3008,9 +5133,15 @@ void main() {
             .whereType<PdfEmbedData>()
             .single;
         final page = find.byKey(const Key('pdf_background_page_0'));
+        // BUG-109: a PDF note is laid out at its fixed pageWidth (400) and
+        // scaled to the screen, so convert screen pixels back to logical.
+        final scale =
+            tester.getSize(find.byKey(const Key('note_page_scale'))).width /
+            400;
         double pageTopInBody() =>
-            tester.getTopLeft(page).dy -
-            tester.getTopLeft(find.byType(QuillEditor)).dy;
+            (tester.getTopLeft(page).dy -
+                tester.getTopLeft(find.byType(QuillEditor)).dy) /
+            scale;
 
         // Placed where it first appeared (below the two lines) and stored.
         expect(current().top, isNotNull);

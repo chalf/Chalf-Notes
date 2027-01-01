@@ -1,6 +1,8 @@
 reports/
 docs/
 *.apk
+.claude-sessions/
+codex-history.md
 
 # Local files and IDE state
 *.class

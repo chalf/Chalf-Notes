@@ -20,8 +20,41 @@ class NoteEmbedTypes {
   static const String audio = 'audio';
   static const String table = 'table';
   static const String pdf = 'pdf';
+  static const String gap = 'gap';
 
-  static const Set<String> all = <String>{image, audio, table, pdf};
+  static const Set<String> all = <String>{image, audio, table, pdf, gap};
+}
+
+/// Invisible vertical blank space in the note body (BUG-108).
+///
+/// Tapping far below the last line (for example on page 10 of a PDF) would
+/// otherwise need hundreds or thousands of blank lines, which makes every
+/// later keystroke slow. One gap stands for that blank space, and the caret
+/// goes to a real line right after it.
+class GapEmbedData {
+  const GapEmbedData(this.height);
+
+  /// Height in logical pixels of the note body.
+  final double height;
+
+  static const double maxHeight = 1000000;
+
+  String toJsonString() => jsonEncode(<String, dynamic>{'h': height});
+
+  BlockEmbed toBlockEmbed() => BlockEmbed(NoteEmbedTypes.gap, toJsonString());
+
+  static GapEmbedData? tryFromPayload(Object? raw) {
+    if (raw is! String || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final h = decoded['h'];
+      if (h is! num || !h.isFinite || h <= 0 || h > maxHeight) return null;
+      return GapEmbedData(h.toDouble());
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 /// Validates that an attachment [path] stored inside Delta JSON is a safe

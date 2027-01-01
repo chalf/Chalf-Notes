@@ -20,6 +20,7 @@ import '../../domain/note.dart';
 import '../../domain/stroke.dart';
 import 'editor_auto_saver.dart';
 import 'embeds/audio_embed_builder.dart';
+import 'embeds/gap_embed_builder.dart';
 import 'embeds/image_embed_builder.dart';
 import 'embeds/media_actions.dart';
 import 'embeds/pdf_embed_builder.dart';
@@ -140,6 +141,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   final Set<String> _confirmedRecoveryTokens = <String>{};
   Future<void>? _activeRecoveryCommit;
   double _lastKeyboardInset = 0;
+  double _lastVisibleHeight = 0;
   bool _pendingScrollToCaret = false;
   bool _cellFocused = false;
   bool _hasPendingTableEdits = false;
@@ -293,6 +295,166 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   final GlobalKey _bodyStackKey = GlobalKey();
   bool _pdfMeasureScheduled = false;
 
+  // BUG-109: A note that contains a PDF is laid out at the fixed logical
+  // width `_pageWidth` and the whole page (text and PDF) is scaled to the
+  // screen, as Samsung Notes does, so text stays on its PDF page when the
+  // device rotates or the note opens on another screen. Notes without a PDF
+  // keep reflowing to the screen width. `kDefaultPageWidth` means "not
+  // chosen yet": the width on screen is adopted the first time it is needed.
+  bool _noteHasPdf = false;
+  bool _pageWidthAdoptScheduled = false;
+  double _lastBodyAvailableWidth = 0;
+  double? _lastBodyScale;
+  bool _rescaleScheduled = false;
+  bool _recordBodyTopScheduled = false;
+  double? _lastBodyTopInContent;
+  ({double oldScale, double newScale, double oldOffset, double? oldBodyTop})?
+  _pendingRescale;
+  final GlobalKey _scaledBodyKey = GlobalKey();
+
+  bool get _pageWidthChosen => _pageWidth != kDefaultPageWidth;
+
+  void _refreshNoteHasPdf() {
+    var hasPdf = !_pdfRuns.isEmpty;
+    if (!hasPdf) {
+      for (final op in _quillController.document.toDelta().toList()) {
+        final data = op.data;
+        if (data is Map && data.containsKey(NoteEmbedTypes.pdf)) {
+          hasPdf = true;
+          break;
+        }
+      }
+    }
+    if (hasPdf != _noteHasPdf && mounted) {
+      setState(() => _noteHasPdf = hasPdf);
+    }
+  }
+
+  void _onPdfRunsChanged() {
+    _refreshNoteHasPdf();
+    _schedulePdfRunsMeasure();
+  }
+
+  void _scheduleAdoptPageWidth(double width) {
+    if (_pageWidthAdoptScheduled || width <= 0) return;
+    _pageWidthAdoptScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pageWidthAdoptScheduled = false;
+      if (!mounted || _pageWidthChosen || !_noteHasPdf) return;
+      setState(() => _pageWidth = width.roundToDouble());
+    });
+  }
+
+  /// Lays the note body out at the logical page width and scales it to the
+  /// available width (scale 1 for notes without a PDF).
+  Widget _buildScaledBody(Widget body) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final available = constraints.maxWidth;
+        _lastBodyAvailableWidth = available;
+        if (_noteHasPdf && !_pageWidthChosen) {
+          _scheduleAdoptPageWidth(available);
+        }
+        final logical = _noteHasPdf && _pageWidthChosen
+            ? _pageWidth
+            : available;
+        final scale = logical > 0 ? available / logical : 1.0;
+        final previousScale = _lastBodyScale;
+        _lastBodyScale = scale;
+        if (previousScale != null &&
+            (scale - previousScale).abs() > 0.001 &&
+            _pageScrollController.hasClients) {
+          _scheduleRescaleScroll(
+            previousScale,
+            scale,
+            _pageScrollController.offset,
+          );
+        } else {
+          _scheduleRecordBodyTop();
+        }
+        return SizedBox(
+          key: _scaledBodyKey,
+          width: available,
+          child: FittedBox(
+            key: const Key('note_page_scale'),
+            fit: BoxFit.fitWidth,
+            alignment: Alignment.topLeft,
+            child: SizedBox(width: logical, child: body),
+          ),
+        );
+      },
+    );
+  }
+
+  /// BUG-112: when the page scale changes (rotation, split screen), keep the
+  /// same spot of the paper at the top of the viewport, and if the user is
+  /// typing, bring the caret back into view. Reading alone never jumps to the
+  /// caret.
+  void _scheduleRescaleScroll(
+    double oldScale,
+    double newScale,
+    double oldOffset,
+  ) {
+    _pendingRescale = (
+      oldScale: _pendingRescale?.oldScale ?? oldScale,
+      newScale: newScale,
+      oldOffset: _pendingRescale?.oldOffset ?? oldOffset,
+      oldBodyTop: _pendingRescale?.oldBodyTop ?? _lastBodyTopInContent,
+    );
+    if (_rescaleScheduled) return;
+    _rescaleScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _rescaleScheduled = false;
+      final pending = _pendingRescale;
+      _pendingRescale = null;
+      if (!mounted || pending == null || !_pageScrollController.hasClients) {
+        return;
+      }
+      final bodyTop = _bodyTopInContent();
+      if (bodyTop != null) {
+        _lastBodyTopInContent = bodyTop;
+        // The header above the body is not scaled and may change height
+        // (padding, title wrapping), so measure the paper position against
+        // where the body started before the change.
+        final paperY = pending.oldOffset - (pending.oldBodyTop ?? bodyTop);
+        if (paperY > 0) {
+          final target =
+              bodyTop + paperY * pending.newScale / pending.oldScale;
+          _pageScrollController.jumpTo(
+            target.clamp(0.0, _pageScrollController.position.maxScrollExtent),
+          );
+        }
+      }
+      if (_bodyFocusNode.hasPrimaryFocus) _ensureCaretVisible();
+    });
+  }
+
+  /// Top of the scaled body in the page scroll view's content coordinates.
+  double? _bodyTopInContent() {
+    if (!_pageScrollController.hasClients) return null;
+    final body = _scaledBodyKey.currentContext?.findRenderObject();
+    final viewport = _viewportKey.currentContext?.findRenderObject();
+    if (body is! RenderBox ||
+        viewport is! RenderBox ||
+        !body.hasSize ||
+        !viewport.hasSize) {
+      return null;
+    }
+    return body.localToGlobal(Offset.zero).dy -
+        viewport.localToGlobal(Offset.zero).dy +
+        _pageScrollController.position.pixels;
+  }
+
+  void _scheduleRecordBodyTop() {
+    if (_recordBodyTopScheduled) return;
+    _recordBodyTopScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _recordBodyTopScheduled = false;
+      if (!mounted) return;
+      _lastBodyTopInContent = _bodyTopInContent() ?? _lastBodyTopInContent;
+    });
+  }
+
   void _schedulePdfRunsMeasure() {
     if (_pdfMeasureScheduled) return;
     _pdfMeasureScheduled = true;
@@ -313,7 +475,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     WidgetsBinding.instance.addObserver(this);
     FocusManager.instance.addListener(_trackCellFocus);
     _pdfRuns
-      ..addListener(_schedulePdfRunsMeasure)
+      ..addListener(_onPdfRunsChanged)
       ..onPlaceRun = _savePdfRunTop;
     _quillController = QuillController.basic();
     _searchController = NoteSearchController(
@@ -341,7 +503,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   QuillController _createEditableQuillController(Document document) {
     return NoteQuillController(
-      document: document,
+      // BUG-119: notes saved by older versions can hold a PDF anchor on a
+      // text line; open them with every anchor on its own line.
+      document: withPdfAnchorsOnOwnLines(document),
       selection: const TextSelection.collapsed(offset: 0),
       config: QuillControllerConfig(
         // ignore: experimental_member_use
@@ -352,7 +516,13 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           onClipboardPaste: _handleSystemClipboardPaste,
         ),
       ),
-    );
+    )..gapLinePitch = _gapLinePitch;
+  }
+
+  double _gapLinePitch() {
+    final editorState = _editorKey.currentState;
+    if (editorState == null) return 0;
+    return TapToTypeHelper.bodyLinePitch(editorState);
   }
 
   Future<void> _loadInitialNote() async {
@@ -467,6 +637,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       initialStrokes: _strokes,
       onDocumentMutated: _onDocumentMutated,
     );
+    final controller = _quillController;
+    if (controller is NoteQuillController) {
+      final history = _history!;
+      controller.runAsOneEdit = (edit) => history.runTextGroup(edit);
+    }
     _richTextController = RichTextController(
       quillController: _quillController,
       history: _history!,
@@ -512,6 +687,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       _onQuillDocChangeForSearch,
     );
 
+    _refreshNoteHasPdf();
     if (mounted) {
       setState(() => _isLoading = false);
       final initialQuery = widget.initialSearchQuery?.trim();
@@ -1834,7 +2010,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
             break;
           }
         }
-      } else if (data is Map && !data.containsKey(NoteEmbedTypes.pdf)) {
+      } else if (data is Map &&
+          !data.containsKey(NoteEmbedTypes.pdf) &&
+          !data.containsKey(NoteEmbedTypes.gap)) {
         last = offset;
       }
       offset += op.length ?? 0;
@@ -1853,6 +2031,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       return null;
     }
     _flushPendingTableEdits();
+    // BUG-109: The first PDF fixes the note's logical page width at the width
+    // the body has right now, so nothing moves or rescales on insertion.
+    if (!_noteHasPdf || !_pageWidthChosen) {
+      final stackBox = _bodyStackKey.currentContext?.findRenderObject();
+      final width = stackBox is RenderBox && stackBox.hasSize
+          ? stackBox.size.width
+          : _lastBodyAvailableWidth;
+      setState(() {
+        if (width > 0) _pageWidth = width.roundToDouble();
+        _noteHasPdf = true;
+      });
+    }
     final anchor = pdf.edited(top: _nextPdfTop());
     final selection = _quillController.selection;
     int? inserted;
@@ -2781,7 +2971,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _bodyFocusNode.dispose();
     _pageScrollController.dispose();
     _pdfRuns
-      ..removeListener(_schedulePdfRunsMeasure)
+      ..removeListener(_onPdfRunsChanged)
       ..dispose();
     _editorInternalScrollController.dispose();
     super.dispose();
@@ -2856,6 +3046,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       final growing = keyboardInset > _lastKeyboardInset;
       _lastKeyboardInset = keyboardInset;
       if (growing && _bodyFocusNode.hasPrimaryFocus) {
+        _scheduleEnsureCaretVisible();
+      }
+    }
+    // BUG-112: the visible area can also shrink without the keyboard or the
+    // page scale changing (e.g. a tablet turned landscape whose page width
+    // stays at its maximum). While typing, keep the caret on screen.
+    final visibleHeight = mediaQuery.size.height - keyboardInset;
+    if (visibleHeight != _lastVisibleHeight) {
+      final shrinking = visibleHeight < _lastVisibleHeight;
+      _lastVisibleHeight = visibleHeight;
+      if (shrinking && _bodyFocusNode.hasPrimaryFocus) {
         _scheduleEnsureCaretVisible();
       }
     }
@@ -3217,7 +3418,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                               // PDF pages are a fixed background behind the
                               // body (like Samsung Notes): blank paper is blank
                               // note space and P3 tap-to-type applies.
-                              PdfLayoutObserver(
+                              _buildScaledBody(PdfLayoutObserver(
                                 onLayout: _schedulePdfRunsMeasure,
                                 child: ListenableBuilder(
                                   listenable: _pdfRuns,
@@ -3306,6 +3507,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                           onCopy: _copyMedia,
                                           onDeleteEmbed: _handleDeleteEmbedAt,
                                         ),
+                                        const NoteGapEmbedBuilder(),
                                         NotePdfEmbedBuilder(
                                           runsController: _pdfRuns,
                                         ),
@@ -3479,7 +3681,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                 ],
                               ),
                                 ),
-                              ),
+                              )),
                             ],
                           ),
                         ),

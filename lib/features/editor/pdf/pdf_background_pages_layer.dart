@@ -716,14 +716,21 @@ class _PdfBackgroundPagesLayerState
     final renderObj = context.findRenderObject();
     final scrollable = Scrollable.maybeOf(context);
     final viewportObj = scrollable?.context.findRenderObject();
+    var pageScale = 1.0;
     if (renderObj is RenderBox && renderObj.hasSize) {
       if (viewportObj is RenderBox && viewportObj.hasSize) {
-        final topInViewport = renderObj
-            .localToGlobal(Offset.zero, ancestor: viewportObj)
-            .dy;
-        viewportHeight = viewportObj.size.height;
-        relScrollStart = -topInViewport;
-        relScrollEnd = viewportHeight - topInViewport;
+        // BUG-109: The note page may be scaled to the screen, so map the
+        // viewport edges into this layer's own (logical) coordinates.
+        final viewportTop = viewportObj.localToGlobal(Offset.zero);
+        final viewportBottom = viewportObj.localToGlobal(
+          Offset(0, viewportObj.size.height),
+        );
+        relScrollStart = renderObj.globalToLocal(viewportTop).dy;
+        relScrollEnd = renderObj.globalToLocal(viewportBottom).dy;
+        viewportHeight = math.max(1.0, relScrollEnd - relScrollStart);
+        final scaled = renderObj.localToGlobal(const Offset(0, 100)).dy -
+            renderObj.localToGlobal(Offset.zero).dy;
+        if (scaled > 0) pageScale = scaled / 100;
       } else {
         final globalTop = renderObj.localToGlobal(Offset.zero).dy;
         relScrollStart = -globalTop;
@@ -746,7 +753,8 @@ class _PdfBackgroundPagesLayerState
 
     // BUG-100: Guarantee ALL visible pages fit inside the shared budget by
     // scaling down render DPR when many thin pages are simultaneously visible.
-    var effectiveDpr = baseDpr.clamp(1.0, 2.0);
+    // Render at the on-screen resolution of the (possibly scaled) page.
+    var effectiveDpr = (baseDpr * pageScale).clamp(1.0, 2.0);
     if (visibleCandidates.isNotEmpty) {
       var visibleBytesAtBase = 0;
       for (final item in visibleCandidates) {
