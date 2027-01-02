@@ -233,7 +233,8 @@ class NoteQuillController extends QuillController {
     }
   }
 
-  /// Called only for an explicit Paste, never for ordinary IME typing.
+  /// Called for an explicit Paste and for a keyboard clipboard suggestion
+  /// that inserts exactly the copied text (see [replaceText]).
   bool pasteCopiedText(String? clipboardText) {
     final clip = _copiedText;
     if (clip == null || readOnly || !selection.isValid) return false;
@@ -289,6 +290,19 @@ class NoteQuillController extends QuillController {
     // ignore: experimental_member_use
     bool shouldNotifyListeners = true,
   }) {
+    // A keyboard clipboard suggestion (e.g. Gboard's chip) commits the copied
+    // text through the IME as a plain insertion over the selection. Treat it
+    // like Paste. Single characters are left alone so normal typing never
+    // matches a one-letter copy.
+    if (data is String &&
+        data.length >= 2 &&
+        _copiedText != null &&
+        selection.isValid &&
+        index == selection.start &&
+        len == selection.end - selection.start &&
+        pasteCopiedText(data)) {
+      return;
+    }
     if (len == 0 &&
         data is String &&
         (data == '\n' || (data.isNotEmpty && !data.contains('\n'))) &&

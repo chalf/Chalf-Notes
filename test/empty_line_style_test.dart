@@ -145,4 +145,35 @@ void main() {
     expect(c.document.toPlainText(), startsWith('\n\n\n\nAbcd\n'));
     expect(attrsOf(c, 'Abcd'), styled);
   });
+
+  group('keyboard clipboard suggestion', () {
+    NoteQuillController copyAbc() {
+      final source = build(4)
+        ..updateSelection(
+          const TextSelection(baseOffset: 4, extentOffset: 7),
+          ChangeSource.local,
+        );
+      // ignore: experimental_member_use
+      expect(source.clipboardSelection(true), isTrue);
+      return source;
+    }
+
+    testWidgets('inserting exactly the copied text keeps its format',
+        (tester) async {
+      copyAbc();
+      final c = build(10);
+      c.replaceText(10, 0, 'Abc', const TextSelection.collapsed(offset: 13));
+      expect(styleAt(c, 10).map((k, a) => MapEntry(k, a.value)), styled);
+      expect(styleAt(c, 12).map((k, a) => MapEntry(k, a.value)), styled);
+      expect(c.selection, const TextSelection.collapsed(offset: 13));
+    });
+
+    testWidgets('ordinary typing stays plain', (tester) async {
+      copyAbc();
+      final c = build(10);
+      c.replaceText(10, 0, 'Ab', const TextSelection.collapsed(offset: 12));
+      expect(styleAt(c, 10).isEmpty, isTrue);
+      expect(styleAt(c, 11).isEmpty, isTrue);
+    });
+  });
 }
