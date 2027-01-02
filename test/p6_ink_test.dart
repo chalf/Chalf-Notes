@@ -285,6 +285,54 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    testWidgets(
+      'toolbar names each tool, fits a 360 dp phone, and its sheets open',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 760));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await openNewNote(tester);
+        try {
+          for (final label in ['Gõ chữ', 'Bút', 'Dạ quang', 'Tẩy']) {
+            expect(find.text(label), findsOneWidget, reason: label);
+          }
+          // Every control is on screen without scrolling the toolbar.
+          final size = tester.getBottomRight(
+            find.byKey(const Key('ink_size_button')),
+          );
+          expect(size.dx, lessThanOrEqualTo(360));
+
+          await tester.tap(find.byKey(const Key('ink_tool_pen')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('ink_tool_pen')));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          for (final kind in PenKind.writingPens) {
+            expect(
+              find.byKey(Key('ink_pen_kind_${kind.id}')),
+              findsOneWidget,
+            );
+          }
+          expect(find.byKey(const Key('ink_size_slider')), findsOneWidget);
+          await tester.tap(find.byKey(const Key('ink_pen_kind_brush')));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          Navigator.of(
+            tester.element(find.byKey(const Key('ink_size_slider'))),
+          ).pop();
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.byKey(const Key('ink_tool_eraser')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('ink_tool_eraser')));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          expect(find.byKey(const Key('ink_erase_all_button')), findsOneWidget);
+        } finally {
+          await closeApp(tester);
+        }
+      },
+    );
+
     for (final tool in ['pen', 'eraser']) {
       for (final end in ['cancel first', 'up', 'cancel']) {
         testWidgets('P6R1 $tool switch to text, $end', (tester) async {

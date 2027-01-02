@@ -9,16 +9,8 @@ import '../../../domain/pen.dart';
 import '../../../domain/stroke.dart';
 import '../text/presets.dart';
 import 'ink_settings.dart';
+import 'ink_tool_icons.dart';
 import 'stroke_geometry.dart';
-
-IconData penIcon(PenKind kind) => switch (kind) {
-  PenKind.fountain => Icons.history_edu_rounded,
-  PenKind.calligraphy => Icons.draw_rounded,
-  PenKind.pen => Icons.edit_rounded,
-  PenKind.pencil => Icons.mode_edit_outline_outlined,
-  PenKind.brush => Icons.brush_rounded,
-  PenKind.highlighter => Icons.border_color_rounded,
-};
 
 String penLabel(AppStrings s, PenKind kind) => switch (kind) {
   PenKind.fountain => s.inkPenFountain,
@@ -33,8 +25,8 @@ int _parseHex(String hex) =>
     int.parse(hex.replaceFirst('#', ''), radix: 16) | 0xFF000000;
 
 /// Top toolbar: text mode, pen, highlighter, eraser, three quick colors and
-/// the stroke size. Tapping the selected pen, highlighter or eraser again
-/// opens its settings.
+/// the stroke size. Each tool is named under its icon. Tapping the selected
+/// pen, highlighter or eraser again opens its settings.
 class InkToolbar extends ConsumerWidget {
   const InkToolbar({
     super.key,
@@ -99,44 +91,61 @@ class InkToolbar extends ConsumerWidget {
           height: 48,
           child: ListView(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 4),
             children: [
                 _ToolButton(
                   key: const Key('ink_tool_text'),
                   tooltip: strings.inkTextMode,
-                  icon: Icons.keyboard_alt_outlined,
+                  label: strings.inkTextMode,
                   selected: tool == InkTool.text,
                   onPressed: () => _tapTool(context, InkTool.text),
+                  icon: (color) => Icon(
+                    Icons.text_fields_rounded,
+                    size: 22,
+                    color: color,
+                  ),
                 ),
                 _ToolButton(
                   key: const Key('ink_tool_pen'),
                   tooltip: penLabel(strings, settings.pen),
-                  icon: penIcon(settings.pen),
+                  label: strings.inkPen,
                   selected: tool == InkTool.pen,
-                  indicator: Color(settings.presetFor(settings.pen).color),
                   onPressed: () => _tapTool(context, InkTool.pen),
+                  icon: (color) => InkToolGlyph(
+                    InkGlyph.pen,
+                    color: color,
+                    ink: Color(settings.presetFor(settings.pen).color),
+                    size: 22,
+                  ),
                 ),
                 _ToolButton(
                   key: const Key('ink_tool_highlighter'),
                   tooltip: strings.inkHighlighter,
-                  icon: penIcon(PenKind.highlighter),
+                  label: strings.inkHighlighterShort,
                   selected: tool == InkTool.highlighter,
-                  indicator: Color(
-                    settings.presetFor(PenKind.highlighter).color,
-                  ),
                   onPressed: () => _tapTool(context, InkTool.highlighter),
+                  icon: (color) => InkToolGlyph(
+                    InkGlyph.highlighter,
+                    color: color,
+                    ink: Color(
+                      settings.presetFor(PenKind.highlighter).color,
+                    ).withValues(alpha: 1),
+                    size: 22,
+                  ),
                 ),
                 _ToolButton(
                   key: const Key('ink_tool_eraser'),
                   tooltip: strings.inkEraser,
-                  icon: Icons.auto_fix_normal_outlined,
+                  label: strings.inkEraser,
                   selected: tool == InkTool.eraser,
                   onPressed: () => _tapTool(context, InkTool.eraser),
+                  icon: (color) =>
+                      InkToolGlyph(InkGlyph.eraser, color: color, size: 22),
                 ),
                 Container(
                   width: 1,
                   height: 24,
-                  margin: const EdgeInsets.symmetric(horizontal: 6),
+                  margin: const EdgeInsets.symmetric(horizontal: 4),
                   color: theme.colorScheme.outlineVariant,
                 ),
                 for (var i = 0; i < settings.quickColors.length; i++)
@@ -162,6 +171,7 @@ class InkToolbar extends ConsumerWidget {
                   key: const Key('ink_size_button'),
                   tooltip: strings.inkSize,
                   level: preset.level,
+                  color: Color(preset.color),
                   onPressed: () => _openSettings(
                     context,
                     tool == InkTool.highlighter
@@ -181,58 +191,74 @@ class _ToolButton extends StatelessWidget {
   const _ToolButton({
     super.key,
     required this.tooltip,
+    required this.label,
     required this.icon,
     required this.selected,
     required this.onPressed,
-    this.indicator,
   });
 
   final String tooltip;
-  final IconData icon;
+  final String label;
+
+  /// Builds the icon in the given color (selected or not).
+  final Widget Function(Color color) icon;
   final bool selected;
   final VoidCallback onPressed;
-  final Color? indicator;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final primary = theme.colorScheme.primary;
+    final color = selected ? primary : theme.colorScheme.onSurfaceVariant;
     return Semantics(
       selected: selected,
       button: true,
       child: Tooltip(
         message: tooltip,
-        child: Material(
-          color: selected
-              ? primary.withValues(alpha: 0.14)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-          child: InkWell(
+        excludeFromSemantics: true,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 2),
+          child: Material(
+            color: selected
+                ? primary.withValues(alpha: 0.14)
+                : Colors.transparent,
             borderRadius: BorderRadius.circular(10),
-            onTap: onPressed,
-            child: SizedBox(
-              width: 44,
-              height: 40,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    icon,
-                    size: 21,
-                    color: selected ? primary : theme.colorScheme.onSurface,
-                  ),
-                  if (indicator != null) ...[
-                    const SizedBox(height: 2),
-                    Container(
-                      width: 18,
-                      height: 3,
-                      decoration: BoxDecoration(
-                        color: indicator,
-                        borderRadius: BorderRadius.circular(2),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: onPressed,
+              child: SizedBox(
+                width: 50,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    icon(color),
+                    const SizedBox(height: 1),
+                    // The bar has a fixed height: large system text grows
+                    // the label a little, then it shrinks to fit. The full
+                    // name stays in the tooltip.
+                    Flexible(
+                      child: MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: 1.3,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontSize: 10.5,
+                              height: 1.1,
+                              color: color,
+                              fontWeight: selected
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ],
-                ],
+                ),
               ),
             ),
           ),
@@ -268,8 +294,8 @@ class _ColorDot extends StatelessWidget {
           onTap: onPressed,
           radius: 20,
           child: SizedBox(
-            width: 36,
-            height: 40,
+            width: 30,
+            height: 44,
             child: Center(
               child: Container(
                 width: 22,
@@ -293,45 +319,49 @@ class _ColorDot extends StatelessWidget {
   }
 }
 
+/// Shows the current line thickness in the current color, so it reads as
+/// "size" and not as one more color.
 class _SizeButton extends StatelessWidget {
   const _SizeButton({
     super.key,
     required this.tooltip,
     required this.level,
+    required this.color,
     required this.onPressed,
   });
 
   final String tooltip;
   final int level;
+  final Color color;
   final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final d = 4 + 14 * level / 100;
+    final thickness = 2 + 8 * level / 100;
     return Tooltip(
       message: tooltip,
       child: InkResponse(
         onTap: onPressed,
-        radius: 20,
+        radius: 22,
         child: SizedBox(
-          width: 40,
-          height: 40,
+          width: 42,
+          height: 44,
           child: Center(
             child: Container(
-              width: 26,
+              width: 38,
               height: 26,
               decoration: BoxDecoration(
-                shape: BoxShape.circle,
+                borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: theme.colorScheme.outlineVariant),
               ),
               alignment: Alignment.center,
               child: Container(
-                width: d,
-                height: d,
+                width: 24,
+                height: thickness,
                 decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: theme.colorScheme.onSurface,
+                  color: color,
+                  borderRadius: BorderRadius.circular(thickness / 2),
                 ),
               ),
             ),
@@ -382,7 +412,17 @@ class _PenSheet extends ConsumerWidget {
                   for (final k in PenKind.writingPens)
                     ChoiceChip(
                       key: Key('ink_pen_kind_${k.id}'),
-                      avatar: Icon(penIcon(k), size: 18),
+                      // How the pen draws, instead of a look-alike icon.
+                      avatar: PenSampleIcon(
+                        k,
+                        color: theme.colorScheme.onSurface,
+                      ),
+                      showCheckmark: false,
+                      // No taller than the label, or the chip cannot lay out.
+                      avatarBoxConstraints: const BoxConstraints.tightFor(
+                        width: 34,
+                        height: 18,
+                      ),
                       label: Text(penLabel(strings, k)),
                       selected: k == settings.pen,
                       onSelected: (_) => notifier.selectPen(k),
@@ -583,9 +623,9 @@ class _EraserSheet extends ConsumerWidget {
             Text(strings.inkEraser, style: theme.textTheme.titleMedium),
             ListTile(
               contentPadding: EdgeInsets.zero,
-              leading: Icon(
-                Icons.radio_button_checked_rounded,
-                color: theme.colorScheme.primary,
+              leading: InkToolGlyph(
+                InkGlyph.eraser,
+                color: theme.colorScheme.onSurfaceVariant,
               ),
               title: Text(strings.inkEraseStroke),
             ),

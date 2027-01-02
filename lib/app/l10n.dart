@@ -262,6 +262,8 @@ class AppStrings {
   String get inkTextMode => isVietnamese ? 'Gõ chữ' : 'Text';
   String get inkPen => isVietnamese ? 'Bút' : 'Pen';
   String get inkHighlighter => isVietnamese ? 'Bút dạ quang' : 'Highlighter';
+  String get inkHighlighterShort =>
+      isVietnamese ? 'Dạ quang' : 'Highlight';
   String get inkEraser => isVietnamese ? 'Tẩy' : 'Eraser';
   String get inkSize => isVietnamese ? 'Cỡ nét' : 'Size';
   String get inkColor => isVietnamese ? 'Màu' : 'Color';
