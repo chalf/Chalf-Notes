@@ -1044,7 +1044,7 @@ void main() {
     });
   });
 
-  group('Samsung behavior: invisible PDF anchors survive text edits', () {
+  group('Reference behavior: invisible PDF anchors survive text edits', () {
     const payload = '{"path":"attachments/n/a.pdf","name":"a.pdf","top":40}';
     NoteQuillController build() => NoteQuillController(
       document: Document.fromJson([
@@ -1343,7 +1343,7 @@ void main() {
         expect(find.byKey(const Key('pdf_background_pages_layer')), findsOneWidget);
         expect(find.byKey(const Key('pdf_background_page_0')), findsOneWidget);
         expect(find.byKey(const Key('pdf_background_page_1')), findsOneWidget);
-        // Samsung Notes: no header or remove button on an inserted PDF.
+        // No header or remove button on an inserted PDF.
         expect(find.byKey(const Key('pdf_background_header_strip')), findsNothing);
         expect(find.byKey(const Key('pdf_remove_background_button')), findsNothing);
         expect(find.byKey(const Key('pdf_embed_card')), findsNothing);
@@ -4754,6 +4754,11 @@ void main() {
           await tester.pump(const Duration(milliseconds: 10));
         });
 
+        // The default 800x600 surface leaves the tapped paper under the
+        // bottom bar once the handwriting toolbar takes its row.
+        await tester.binding.setSurfaceSize(const Size(800, 700));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
         final pdfSrc = writeTempFile('b107.pdf', _kMinimalPdfBytes);
         final handle = _CountingRenderHandle(
           pageCount: 2,
@@ -4899,7 +4904,7 @@ void main() {
     );
 
     testWidgets(
-      'Samsung behavior: PDF is a fixed background (typing above never pushes it), has no remove button, survives text deletion, and only Undo removes it',
+      'Reference behavior: PDF is a fixed background (typing above never pushes it), has no remove button, survives text deletion, and only Undo removes it',
       (tester) async {
         addTearDown(() async {
           await tester.pumpWidget(const SizedBox.shrink());
@@ -5054,7 +5059,7 @@ void main() {
     );
 
     testWidgets(
-      'Samsung behavior: a PDF added while the note was closed (no stored top) is placed once below the text, saved without an Undo step, and then stays fixed',
+      'Reference behavior: a PDF added while the note was closed (no stored top) is placed once below the text, saved without an Undo step, and then stays fixed',
       (tester) async {
         addTearDown(() async {
           await tester.pumpWidget(const SizedBox.shrink());

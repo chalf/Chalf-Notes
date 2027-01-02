@@ -14,7 +14,7 @@ export '../pdf/pdf_runs_controller.dart' show PdfRunsController;
 
 /// Renders a `pdf` embed as an invisible anchor in the note body.
 ///
-/// Like Samsung Notes, an inserted PDF is a fixed background: its pages are
+/// An inserted PDF is a fixed background: its pages are
 /// painted by [PdfRunsBackground] at the stored [PdfEmbedData.top], behind the
 /// Quill text, and typing above them never pushes them down. There is no
 /// remove button; Undo removes a PDF that was just inserted. Taps on the

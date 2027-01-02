@@ -29,6 +29,9 @@ import 'pdf/pdf_runs_controller.dart';
 import 'embeds/table_embed_builder.dart';
 import 'embeds/table_picker_dialog.dart';
 import 'history/unified_history.dart';
+import 'ink/ink_layer.dart';
+import 'ink/ink_settings.dart';
+import 'ink/ink_toolbar.dart';
 import 'media/audio_player_adapter.dart';
 import 'media/media_clipboard.dart';
 import 'media/media_picker_service.dart';
@@ -297,7 +300,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   // BUG-109: A note that contains a PDF is laid out at the fixed logical
   // width `_pageWidth` and the whole page (text and PDF) is scaled to the
-  // screen, as Samsung Notes does, so text stays on its PDF page when the
+  // screen, so text stays on its PDF page when the
   // device rotates or the note opens on another screen. Notes without a PDF
   // keep reflowing to the screen width. `kDefaultPageWidth` means "not
   // chosen yet": the width on screen is adopted the first time it is needed.
@@ -313,6 +316,79 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   final GlobalKey _scaledBodyKey = GlobalKey();
 
   bool get _pageWidthChosen => _pageWidth != kDefaultPageWidth;
+
+  // Handwriting. Strokes are stored in page units, so a note with strokes
+  // is laid out at its fixed page width like a note with a PDF: the text
+  // then wraps the same way on every screen and the ink stays on its words.
+  InkTool _inkTool = InkTool.text;
+  bool _noteHasInk = false;
+  final InkRenderCache _inkCache = InkRenderCache();
+  final ValueNotifier<Set<String>> _inkHidden = ValueNotifier<Set<String>>(
+    const <String>{},
+  );
+
+  bool get _usesFixedPage => _noteHasPdf || _noteHasInk;
+  bool get _inkMode => _inkTool != InkTool.text;
+
+  /// Page width the strokes are measured against.
+  double get _inkPageWidth => _usesFixedPage && _pageWidthChosen
+      ? _pageWidth
+      : _lastBodyAvailableWidth;
+
+  List<Stroke> get _currentStrokes => _history?.strokes ?? _strokes;
+
+  void _onHistoryChanged() {
+    final history = _history;
+    if (history == null) return;
+    final hasInk = history.strokesView.isNotEmpty;
+    if (_inkHidden.value.isNotEmpty) {
+      _inkHidden.value = const <String>{};
+    }
+    if (hasInk != _noteHasInk && mounted) {
+      setState(() => _noteHasInk = hasInk);
+    }
+  }
+
+  void _setInkTool(InkTool tool) {
+    if (tool == _inkTool) return;
+    if (tool != InkTool.text) {
+      _flushPendingTableEdits();
+      // Drawing hides the keyboard, as in the reference app's pen mode.
+      final focus = FocusManager.instance.primaryFocus;
+      if (focus != null && focus != _searchFocusNode) focus.unfocus();
+    }
+    setState(() => _inkTool = tool);
+  }
+
+  void _commitStroke(Stroke stroke) {
+    final history = _history;
+    if (history == null || _hasUnreadableOfficialBody) return;
+    if (!_usesFixedPage && _lastBodyAvailableWidth > 0) {
+      // First stroke of a note without a PDF: fix the page at the width it
+      // was drawn on, so nothing moves.
+      _pageWidth = _lastBodyAvailableWidth.roundToDouble();
+    }
+    history.commitStroke(stroke);
+  }
+
+  void _eraseStrokes(Set<String> ids) {
+    _history?.removeStrokes(ids);
+    _inkHidden.value = const <String>{};
+  }
+
+  void _eraseAllStrokes() {
+    final history = _history;
+    if (history == null || history.strokesView.isEmpty) return;
+    history.replaceAllStrokes(const <Stroke>[]);
+  }
+
+  void _onStylusSeen() {
+    if (!ref.read(inkSettingsProvider.notifier).onStylusSeen()) return;
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(AppStrings.of(context).inkStylusDetected)),
+    );
+  }
 
   void _refreshNoteHasPdf() {
     var hasPdf = !_pdfRuns.isEmpty;
@@ -340,7 +416,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _pageWidthAdoptScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _pageWidthAdoptScheduled = false;
-      if (!mounted || _pageWidthChosen || !_noteHasPdf) return;
+      if (!mounted || _pageWidthChosen || !_usesFixedPage) return;
       setState(() => _pageWidth = width.roundToDouble());
     });
   }
@@ -352,10 +428,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       builder: (context, constraints) {
         final available = constraints.maxWidth;
         _lastBodyAvailableWidth = available;
-        if (_noteHasPdf && !_pageWidthChosen) {
+        if (_usesFixedPage && !_pageWidthChosen) {
           _scheduleAdoptPageWidth(available);
         }
-        final logical = _noteHasPdf && _pageWidthChosen
+        final logical = _usesFixedPage && _pageWidthChosen
             ? _pageWidth
             : available;
         final scale = logical > 0 ? available / logical : 1.0;
@@ -636,7 +712,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       quillController: _quillController,
       initialStrokes: _strokes,
       onDocumentMutated: _onDocumentMutated,
-    );
+    )..addListener(_onHistoryChanged);
+    _noteHasInk = _strokes.isNotEmpty;
     final controller = _quillController;
     if (controller is NoteQuillController) {
       final history = _history!;
@@ -1369,7 +1446,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       id: _noteId,
       title: _titleController.text,
       bodyDeltaJson: candidateDeltaJson,
-      strokes: _strokes,
+      strokes: _currentStrokes,
       pageWidth: _pageWidth,
       plainFolded: NoteJsonCodec.foldPlainText(
         _titleController.text,
@@ -1972,8 +2049,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   static const double _pdfInsertGap = 16;
 
   /// Where a newly inserted PDF starts in the body: at the top of an empty
-  /// note, otherwise just below the last text, image, table or PDF. Like
-  /// Samsung Notes the PDF then stays there as a background; text typed above
+  /// note, otherwise just below the last text, image, table or PDF.
+  /// The PDF then stays there as a background; text typed above
   /// it later does not push it down.
   double _nextPdfTop() {
     var top = 0.0;
@@ -2039,7 +2116,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _flushPendingTableEdits();
     // BUG-109: The first PDF fixes the note's logical page width at the width
     // the body has right now, so nothing moves or rescales on insertion.
-    if (!_noteHasPdf || !_pageWidthChosen) {
+    if (!_usesFixedPage || !_pageWidthChosen) {
       final stackBox = _bodyStackKey.currentContext?.findRenderObject();
       final width = stackBox is RenderBox && stackBox.hasSize
           ? stackBox.size.width
@@ -2174,7 +2251,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       if (!isTargetStillValid()) return;
       // BUG-94: The PDF starts below the existing content (or at the top of
       // an empty note) so it never covers earlier text, and then stays there
-      // as a fixed background like in Samsung Notes.
+      // as a fixed background.
       final insertedOffset = _insertPdfAnchor(
         PdfEmbedData(
           path: stored.relativePath,
@@ -2449,7 +2526,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       id: _noteId,
       title: _titleController.text,
       bodyDeltaJson: deltaJson,
-      strokes: _strokes,
+      strokes: _currentStrokes,
       pageWidth: _pageWidth,
       plainFolded: NoteJsonCodec.foldPlainText(_titleController.text, plain),
       createdAt: _createdAt,
@@ -2726,7 +2803,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 
   bool _handleTapToType(Offset globalPosition) {
-    if (_isDeleting ||
+    if (_inkMode ||
+        _isDeleting ||
         _deletedSuccessfully ||
         _hasUnreadableOfficialBody ||
         _history == null) {
@@ -2971,7 +3049,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _quillController.removeListener(_onBodyChanged);
     _autoSaver?.dispose();
     _richTextController?.dispose();
-    _history?.dispose();
+    _history
+      ?..removeListener(_onHistoryChanged)
+      ..dispose();
+    _inkCache.dispose();
+    _inkHidden.dispose();
     _titleController.dispose();
     _quillController.dispose();
     _bodyFocusNode.dispose();
@@ -3038,6 +3120,65 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           ),
         ],
       ),
+    );
+  }
+
+  /// Height the page body must reach: below the last PDF page, below the
+  /// lowest stroke, and while drawing one more screen of paper below it.
+  double _bodyMinHeight(double viewportHeight) {
+    var minHeight = _pdfRuns.contentBottom > 0
+        ? _pdfRuns.contentBottom + 24
+        : 0.0;
+    final history = _history;
+    final pageWidth = _inkPageWidth;
+    if (history != null && pageWidth > 0) {
+      final inkBottom = _inkCache.bottomOf(
+        history.strokesView,
+        history.strokesRevision,
+        pageWidth,
+      );
+      if (inkBottom > 0) minHeight = math.max(minHeight, inkBottom + 48);
+      if (_inkMode) {
+        final scale = _lastBodyScale ?? 1.0;
+        minHeight = math.max(
+          minHeight,
+          inkBottom + viewportHeight / (scale > 0 ? scale : 1.0),
+        );
+      }
+    }
+    return minHeight;
+  }
+
+  Widget _buildInkStrokes(InkPlane plane) {
+    final history = _history!;
+    return ListenableBuilder(
+      listenable: history,
+      builder: (context, _) => InkStrokesLayer(
+        plane: plane,
+        cache: _inkCache,
+        strokes: history.strokesView,
+        revision: history.strokesRevision,
+        pageWidth: _inkPageWidth,
+        hidden: _inkHidden,
+      ),
+    );
+  }
+
+  Widget _buildInkInput() {
+    final history = _history!;
+    return InkInputLayer(
+      tool: _inkTool,
+      settings: ref.watch(inkSettingsProvider),
+      pageWidth: _inkPageWidth,
+      readStrokes: () => history.strokesView,
+      cache: _inkCache,
+      hidden: _inkHidden,
+      scrollController: _pageScrollController,
+      onStrokeFinished: _commitStroke,
+      onErase: _eraseStrokes,
+      onInkStart: () => _autoSaver?.lockDraftTimer(),
+      onInkEnd: () => _autoSaver?.unlockDraftTimer(),
+      onStylusSeen: _onStylusSeen,
     );
   }
 
@@ -3422,17 +3563,20 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                 color: theme.colorScheme.outlineVariant,
                               ),
                               // PDF pages are a fixed background behind the
-                              // body (like Samsung Notes): blank paper is blank
+                              // body: blank paper is blank
                               // note space and P3 tap-to-type applies.
                               _buildScaledBody(PdfLayoutObserver(
                                 onLayout: _schedulePdfRunsMeasure,
                                 child: ListenableBuilder(
-                                  listenable: _pdfRuns,
+                                  listenable: Listenable.merge(<Listenable>[
+                                    _pdfRuns,
+                                    _history!,
+                                  ]),
                                   builder: (context, child) => ConstrainedBox(
                                     constraints: BoxConstraints(
-                                      minHeight: _pdfRuns.contentBottom > 0
-                                          ? _pdfRuns.contentBottom + 24
-                                          : 0,
+                                      minHeight: _bodyMinHeight(
+                                        constraints.maxHeight,
+                                      ),
                                     ),
                                     child: child,
                                   ),
@@ -3452,6 +3596,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                           _activePdfSearchTextFor,
                                       searchNavigationEpoch:
                                           _searchController.navigationEpoch,
+                                    ),
+                                  ),
+                                  Positioned.fill(
+                                    child: _buildInkStrokes(
+                                      InkPlane.underText,
                                     ),
                                   ),
                                   QuillEditor(
@@ -3671,6 +3820,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                       },
                                     ),
                                   ),
+                                  Positioned.fill(
+                                    child: _buildInkStrokes(
+                                      InkPlane.overText,
+                                    ),
+                                  ),
                                   if (_cachedBodyHitRects.isNotEmpty)
                                     Positioned.fill(
                                       child: IgnorePointer(
@@ -3695,6 +3849,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                       controller: _pdfRuns,
                                     ),
                                   ),
+                                  if (_inkMode)
+                                    Positioned.fill(
+                                      child: _buildInkInput(),
+                                    ),
                                 ],
                               ),
                                 ),
@@ -3727,6 +3885,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                             absorbing: _isDeleting,
                             child: Column(
                               children: [
+                                if (!_hasUnreadableOfficialBody &&
+                                    !compactChrome)
+                                  InkToolbar(
+                                    tool: _inkTool,
+                                    onToolChanged: _setInkTool,
+                                    onEraseAll: _eraseAllStrokes,
+                                    hasStrokes: _noteHasInk,
+                                    pageWidth: _inkPageWidth > 0
+                                        ? _inkPageWidth
+                                        : constraints.maxWidth,
+                                  ),
                                 if (_searchController.isOpen &&
                                     !mergeSearchIntoAppBar)
                                   EditorSearchBar(
@@ -3753,6 +3922,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                   ),
                                 ),
                                 if (_richTextController != null &&
+                                    !_inkMode &&
                                     !hideFormatBarForSearch &&
                                     !_hasUnreadableOfficialBody)
                                   BottomFormatBar(

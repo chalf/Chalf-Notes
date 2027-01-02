@@ -358,7 +358,7 @@ void main() {
       expect(loadError, findsNothing);
       expect(layer, findsOneWidget);
       expect(find.byKey(const Key('pdf_background_page_0')), findsOneWidget);
-      // Samsung Notes: a PDF is a plain background, with no header or
+      // A PDF is a plain background, with no header or
       // remove button (only Undo removes it).
       expect(find.byKey(const Key('pdf_background_header_strip')), findsNothing);
       expect(

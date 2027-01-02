@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_quill/flutter_quill.dart';
@@ -118,6 +119,10 @@ class UnifiedHistory extends ChangeNotifier {
   int? _lastEditOffset;
 
   List<Stroke> get strokes => List<Stroke>.unmodifiable(_strokes);
+
+  /// Live read-only view of the strokes, without copying (for painting and
+  /// hit testing on every pointer move).
+  List<Stroke> get strokesView => UnmodifiableListView<Stroke>(_strokes);
   int get strokesRevision => _strokesRevision;
 
   bool get canUndo => _undoStack.isNotEmpty;
@@ -339,6 +344,12 @@ class UnifiedHistory extends ChangeNotifier {
     _selectionMovedSinceLastEdit = false;
     onDocumentMutated?.call();
     notifyListeners();
+  }
+
+  /// Removes the strokes with [ids] as one undo step (one eraser gesture).
+  void removeStrokes(Set<String> ids) {
+    if (ids.isEmpty || !_strokes.any((s) => ids.contains(s.id))) return;
+    replaceAllStrokes(_strokes.where((s) => !ids.contains(s.id)).toList());
   }
 
   void replaceAllStrokes(List<Stroke> nextStrokes) {

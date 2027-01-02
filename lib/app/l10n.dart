@@ -258,6 +258,37 @@ class AppStrings {
   String get lostMediaLater => isVietnamese ? 'Để sau' : 'Later';
   String get lostMediaDiscard => isVietnamese ? 'Bỏ qua' : 'Discard';
 
+  // Handwriting
+  String get inkTextMode => isVietnamese ? 'Gõ chữ' : 'Text';
+  String get inkPen => isVietnamese ? 'Bút' : 'Pen';
+  String get inkHighlighter => isVietnamese ? 'Bút dạ quang' : 'Highlighter';
+  String get inkEraser => isVietnamese ? 'Tẩy' : 'Eraser';
+  String get inkSize => isVietnamese ? 'Cỡ nét' : 'Size';
+  String get inkColor => isVietnamese ? 'Màu' : 'Color';
+  String inkQuickColor(int index) =>
+      isVietnamese ? 'Màu nhanh $index' : 'Quick color $index';
+  String get inkPenSettings => isVietnamese ? 'Cài đặt bút' : 'Pen settings';
+  String get inkPenFountain => isVietnamese ? 'Bút máy' : 'Fountain pen';
+  String get inkPenCalligraphy =>
+      isVietnamese ? 'Bút thư pháp' : 'Calligraphy pen';
+  String get inkPenBallpoint => isVietnamese ? 'Bút bi' : 'Pen';
+  String get inkPenPencil => isVietnamese ? 'Bút chì' : 'Pencil';
+  String get inkPenBrush => isVietnamese ? 'Cọ' : 'Brush';
+  String get inkStylusOnly =>
+      isVietnamese ? 'Chỉ vẽ bằng bút cảm ứng' : 'Draw with stylus only';
+  String get inkStylusOnlyHint => isVietnamese
+      ? 'Ngón tay dùng để cuộn và chọn chữ.'
+      : 'Use your finger to scroll and select text.';
+  String get inkStylusDetected => isVietnamese
+      ? 'Đã nhận bút cảm ứng: ngón tay giờ chỉ cuộn trang. Đổi trong cài đặt bút.'
+      : 'Stylus detected: your finger now scrolls. Change this in pen settings.';
+  String get inkEraseStroke =>
+      isVietnamese ? 'Xóa cả nét chạm vào' : 'Erase whole strokes';
+  String get inkEraseHighlighterOnly =>
+      isVietnamese ? 'Chỉ xóa nét bút dạ quang' : 'Erase highlighter only';
+  String get inkEraseAll =>
+      isVietnamese ? 'Xóa tất cả nét vẽ tay' : 'Erase all handwriting';
+
   // Settings
   String get settingsTitle => isVietnamese ? 'Cài đặt' : 'Settings';
   String get themeSection => isVietnamese ? 'Giao diện' : 'Theme';

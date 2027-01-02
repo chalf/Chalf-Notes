@@ -72,7 +72,25 @@ class EditorAutoSaver {
     _revision++;
     _isDirty = true;
     _setStatus(SaveStatus.dirty);
-    _scheduleDraftTimer();
+    if (!_timerLocked) _scheduleDraftTimer();
+  }
+
+  bool _timerLocked = false;
+
+  /// Holds the draft timer while a finger or pen is on the page, so a draft
+  /// is never written in the middle of a stroke.
+  void lockDraftTimer() {
+    _timerLocked = true;
+    _draftTimer?.cancel();
+    _draftTimer = null;
+  }
+
+  /// Releases [lockDraftTimer] and, if there are unsaved edits, writes the
+  /// draft 10 seconds later.
+  void unlockDraftTimer() {
+    if (!_timerLocked) return;
+    _timerLocked = false;
+    if (_isDirty && !_blocksSaves) _scheduleDraftTimer();
   }
 
   void _scheduleDraftTimer() {

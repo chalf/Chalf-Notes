@@ -1566,7 +1566,7 @@ void main() {
       // Manual drag up to top must NOT be forcibly scrolled back down
       await tester.drag(
         find.byType(SingleChildScrollView).first,
-        const Offset(0, 300),
+        const Offset(0, 400),
       );
       await tester.pumpAndSettle();
       final scrollable = tester.state<ScrollableState>(

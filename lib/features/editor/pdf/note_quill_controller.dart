@@ -14,7 +14,7 @@ import '../../../domain/embeds.dart';
 /// the PDF, which is moved to the end of the document. Its position on the
 /// page does not change because it is stored in the anchor itself. The whole
 /// edit stays a single Undo step. Undo/Redo compose the document directly and
-/// are therefore the only way to remove an inserted PDF, as in Samsung Notes.
+/// are therefore the only way to remove an inserted PDF.
 ///
 /// Pasting a copied selection never duplicates an anchor either: Quill's
 /// internal paste carries the copied Delta, and PDF anchors are dropped from
@@ -161,8 +161,8 @@ class NoteQuillController extends QuillController {
   /// Enter splits a formatted line). Quill instead borrows the inline format
   /// of the nearest text above, across any number of empty lines: after
   /// formatting one word, every empty line below it would type in that
-  /// format while the lines above it type plain. Samsung Notes types plain
-  /// there.
+  /// format while the lines above it type plain. The empty lines type
+  /// plain instead.
   @override
   Style getSelectionStyle() {
     final range = selection;

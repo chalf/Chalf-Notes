@@ -10,7 +10,7 @@ import '../../../domain/embeds.dart';
 /// One inserted PDF: an invisible anchor in the Quill document plus the run
 /// of page backgrounds painted behind the note body.
 ///
-/// Like Samsung Notes, the pages are a fixed background. They sit at
+/// The pages are a fixed background. They sit at
 /// [PdfEmbedData.top] in the body and never move when text above them grows
 /// or shrinks. The anchor only keeps the PDF in the document so Undo/Redo,
 /// saving, search and attachment cleanup keep working.

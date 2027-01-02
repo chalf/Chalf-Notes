@@ -10,7 +10,11 @@ class StrokePoint {
 
   final double x;
   final double y;
+
+  /// Normalized 0..1 for a stylus that reports pressure; 0 for a finger.
   final double pressure;
+
+  /// Milliseconds since the first point of the stroke.
   final int timestampMs;
 
   Offset get offset => Offset(x, y);
@@ -27,6 +31,9 @@ class StrokePoint {
   }
 }
 
+/// What drew a stroke. Pressure only shapes strokes drawn with a stylus.
+enum StrokeInput { touch, stylus }
+
 class Stroke {
   const Stroke({
     required this.id,
@@ -34,6 +41,7 @@ class Stroke {
     required this.colorArgb,
     this.sizeLevel = 15,
     required this.points,
+    this.input = StrokeInput.touch,
   });
 
   final String id;
@@ -41,6 +49,7 @@ class Stroke {
   final int colorArgb;
   final int sizeLevel;
   final List<StrokePoint> points;
+  final StrokeInput input;
 
   Color get color => Color(colorArgb);
 
@@ -49,6 +58,7 @@ class Stroke {
     'tool': tool,
     'color': '#${colorArgb.toRadixString(16).padLeft(8, '0').toUpperCase()}',
     'sizeLevel': sizeLevel,
+    'input': input.name,
     'points': points.map((p) => p.toJsonList()).toList(),
   };
 
@@ -68,6 +78,9 @@ class Stroke {
       tool: json['tool'] as String? ?? 'fountain',
       colorArgb: argb,
       sizeLevel: (json['sizeLevel'] as num?)?.toInt() ?? 15,
+      input: json['input'] == StrokeInput.stylus.name
+          ? StrokeInput.stylus
+          : StrokeInput.touch,
       points: rawPoints
           .whereType<List<dynamic>>()
           .map(StrokePoint.fromJsonList)
